@@ -527,4 +527,3 @@ class OrderArchivalScheduler:
         return 0
 
 # End of order_processor.py template structure
-"""

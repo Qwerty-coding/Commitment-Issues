@@ -106,10 +106,10 @@ func Build(
 		}
 	}
 
-	// 4. Validate the replacement is non-empty (the caller validated syntax
-	//    upstream; here we only reject obviously invalid cases).
+	// 4. Validate the replacement is non-empty unless the conflict region itself
+	//    has an empty side (a valid deletion resolution).
 	replacement := res.Replacement
-	if strings.TrimSpace(replacement) == "" {
+	if strings.TrimSpace(replacement) == "" && !allowsEmptyRegionReplacement(region) {
 		return PreviewResult{}, ErrInvalidPatch
 	}
 
@@ -291,7 +291,10 @@ func applyRegionReplacement(originalContent string, region git.ConflictRegion, r
 	prefix := lines[:region.StartLine-1]
 	suffix := lines[region.EndLine:]
 
-	replacementLines := strings.Split(replacement, "\n")
+	var replacementLines []string
+	if strings.TrimSpace(replacement) != "" {
+		replacementLines = strings.Split(replacement, "\n")
+	}
 
 	out := make([]string, 0, len(prefix)+len(replacementLines)+len(suffix))
 	out = append(out, prefix...)
@@ -432,7 +435,10 @@ func buildUnifiedDiff(filename, original, proposed string) string {
 //
 // When no such duplication is detectable, replacement is returned unchanged.
 func normalizeToConflictRegion(replacement string, region git.ConflictRegion, allLines []string) string {
-	replacementLines := strings.Split(replacement, "\n")
+	var replacementLines []string
+	if strings.TrimSpace(replacement) != "" {
+		replacementLines = strings.Split(replacement, "\n")
+	}
 	firstRep := firstNonEmptyLine(replacementLines)
 	if firstRep < 0 {
 		return replacement
@@ -617,4 +623,10 @@ func cleanMarkdownFences(s string) string {
 		return strings.TrimRight(trimmed, " \t\r\n")
 	}
 	return s
+}
+
+func allowsEmptyRegionReplacement(region git.ConflictRegion) bool {
+	hasOurs := strings.TrimSpace(region.Ours) != ""
+	hasTheirs := strings.TrimSpace(region.Theirs) != ""
+	return hasOurs != hasTheirs
 }

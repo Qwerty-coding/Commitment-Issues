@@ -810,4 +810,3 @@ func MatchConflictRegion(regions []ConflictRegion, line int, ourContent, theirCo
 	}
 	return closest, true
 }
-

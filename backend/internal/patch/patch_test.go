@@ -220,6 +220,34 @@ func TestBuild_InvalidAIReplacement(t *testing.T) {
 	}
 }
 
+func TestBuild_EmptyDeletionWhenOneSideEmpty(t *testing.T) {
+	content := strings.Join([]string{
+		"function demo() {",
+		"<<<<<<< HEAD",
+		"=======",
+		"  console.log('extra');",
+		">>>>>>> feature",
+		"  return true;",
+		"}",
+	}, "\n") + "\n"
+	analysis, data := setupAnalysis(t, content)
+
+	res := resolutions.Resolution{
+		ID:          "res-del",
+		File:        "sample.js",
+		RegionID:    "0",
+		Replacement: "",
+	}
+	result, err := Build(analysis, res, data)
+	if err != nil {
+		t.Fatalf("expected valid empty deletion to build cleanly, got: %v", err)
+	}
+	want := "function demo() {\n  return true;\n}\n"
+	if result.ProposedContent != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", result.ProposedContent, want)
+	}
+}
+
 func TestBuild_AmbiguousRegionRejection(t *testing.T) {
 	content := sampleConflictFile(1)
 	analysis, data := setupAnalysis(t, content)

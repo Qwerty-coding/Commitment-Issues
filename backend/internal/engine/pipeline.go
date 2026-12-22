@@ -400,6 +400,17 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 		report.PrintPayloadJSON(&buf, payload, jsonBytes)
 	}
 
+	// Compute working-tree conflict regions up front so both run-scoped storage
+	// and ScopeRegion AI resolution use the exact same region list (even when
+	// run is nil).
+	absFilePath := filepath.Join(repoRoot, targetFile)
+	var wtRegions []git.ConflictRegion
+	if conflictData.Source == git.SourceInline {
+		wtRegions = conflictData.Regions
+	} else if data, readErr := os.ReadFile(absFilePath); readErr == nil {
+		wtRegions = git.ParseConflictRegions(string(data)).Regions
+	}
+
 	// Register run-scoped state only once every deterministic input is computed.
 	// All keys are repository-safe so identical relative paths in different
 	// repositories never overwrite one another.
@@ -411,22 +422,12 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 		var (
 			contentHash         string
 			regionContextHashes map[string]string
-			wtRegions           []git.ConflictRegion
 		)
-		absFilePath := filepath.Join(repoRoot, targetFile)
 		if ch, rh, hashErr := fileutil.RegionContextHashesForFile(absFilePath); hashErr == nil {
 			contentHash = ch
 			regionContextHashes = rh
 		} else {
 			debugPrintf("[analyze] file %s: Phase 2 hash skipped: %v\n", targetFile, hashErr)
-		}
-		// Use the regions already parsed from the on-disk file when source is
-		// inline. For staged files, re-read the working-tree copy (which still
-		// has markers at apply time) for accurate region capture.
-		if conflictData.Source == git.SourceInline {
-			wtRegions = conflictData.Regions
-		} else if data, readErr := os.ReadFile(absFilePath); readErr == nil {
-			wtRegions = git.ParseConflictRegions(string(data)).Regions
 		}
 
 		run.RegisterAnalysis(repoRoot, promptcontext.FileAnalysis{
@@ -457,7 +458,8 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 	report.PrintDiffReport(&buf, smartDiff)
 
 	if runAI {
-		if err := runAIResolution(ctx, run, repoRoot, filepath.Join(repoRoot, targetFile), &buf, targetFile, smartDiff, promptCtx, cfg); err != nil {
+		targets := promptcontext.ResolutionTargets(conflictData.FileName, wtRegions, smartDiff.Collisions)
+		if err := runAIResolution(ctx, run, repoRoot, absFilePath, &buf, targetFile, targets, promptCtx, cfg); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return FileOutcome{File: targetFile, Output: buf.String(), Err: ctxErr}
 			}
@@ -477,8 +479,8 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 // runAIResolution resolves each collision in order, honoring cancellation,
 // applying the configured health check, per-request timeout and retry policy,
 // and recording every outcome as a run-scoped suggestion.
-func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePath string, buf *bytes.Buffer, targetFile string, smartDiff semantic.SmartDiffResult, promptCtx promptcontext.PromptContextIR, cfg Config) error {
-	debugPrintf("[analyze] file %s: starting AI resolution for %d collision(s) via %s\n", targetFile, len(smartDiff.Collisions), cfg.AI.Provider)
+func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePath string, buf *bytes.Buffer, targetFile string, targets []semantic.DiffItem, promptCtx promptcontext.PromptContextIR, cfg Config) error {
+	debugPrintf("[analyze] file %s: starting AI resolution for %d collision(s) via %s\n", targetFile, len(targets), cfg.AI.Provider)
 	fmt.Fprintf(buf, "\nInitializing AI Provider: %s (model: %s)...\n", cfg.AI.Provider, cfg.AI.Model)
 
 	// The engine-level confidence threshold governs the pipeline; keep the
@@ -493,7 +495,7 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		recordAISetupFailures(run, repoRoot, targetFile, smartDiff, aiConfig, err)
+		recordAISetupFailures(run, repoRoot, targetFile, targets, aiConfig, err)
 		return nil
 	}
 
@@ -504,11 +506,11 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		recordAISetupFailures(run, repoRoot, targetFile, smartDiff, aiConfig, err)
+		recordAISetupFailures(run, repoRoot, targetFile, targets, aiConfig, err)
 		return nil
 	}
 
-	for i, collision := range smartDiff.Collisions {
+	for i, collision := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -603,7 +605,7 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			debugPrintf("[analyze] file %s: collision %d/%d failed after %s: %v\n", targetFile, i+1, len(smartDiff.Collisions), duration, aiErr)
+			debugPrintf("[analyze] file %s: collision %d/%d failed after %s: %v\n", targetFile, i+1, len(targets), duration, aiErr)
 			fmt.Fprintf(buf, "     ⚠ AI Error: %v\n", aiErr)
 			continue
 		}
@@ -625,7 +627,7 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 			}
 			verificationRes = verification.EvaluateReplacement(targetFile, res.SuggestedCode, proposedFileFor(absFilePath, verificationRegion, res.SuggestedCode), verificationRegion)
 		}
-		debugPrintf("[analyze] file %s: collision %d/%d resolved in %s (local verification score=%d%%)\n", targetFile, i+1, len(smartDiff.Collisions), duration, verificationRes.Score)
+		debugPrintf("[analyze] file %s: collision %d/%d resolved in %s (local verification score=%d%%)\n", targetFile, i+1, len(targets), duration, verificationRes.Score)
 		fmt.Fprintf(buf, "     ✓ Resolved (Local Verification Score: %d%%)\n", verificationRes.Score)
 		fmt.Fprintf(buf, "       Explanation: %s\n", res.Explanation)
 		fmt.Fprintf(buf, "       Suggested Code:\n")
@@ -636,13 +638,13 @@ func runAIResolution(ctx context.Context, run *runstate.Run, repoRoot, absFilePa
 	return nil
 }
 
-func recordAISetupFailures(run *runstate.Run, repoRoot, targetFile string, smartDiff semantic.SmartDiffResult, cfg ai.Config, err error) {
+func recordAISetupFailures(run *runstate.Run, repoRoot, targetFile string, targets []semantic.DiffItem, cfg ai.Config, err error) {
 	if run == nil {
 		return
 	}
 	typed := ai.AsError(err)
 	now := time.Now().UTC()
-	for _, collision := range smartDiff.Collisions {
+	for _, collision := range targets {
 		key := semantic.DiffKey(collision)
 		run.SaveSuggestion(repoRoot, runstate.Suggestion{
 			ID:           runstate.SuggestionKey(repoRoot, targetFile, key),

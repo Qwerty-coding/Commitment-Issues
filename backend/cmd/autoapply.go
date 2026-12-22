@@ -90,7 +90,8 @@ func applyRegionGroup(
 			return false, len(group.suggestions), fmt.Errorf("region %s: collision %q below threshold (%d)",
 				group.regionID, sugg.Collision.Name, sugg.Verification.Score)
 		}
-		if strings.TrimSpace(sugg.Resolution.SuggestedCode) == "" {
+		allowsEmpty := (strings.TrimSpace(sugg.Collision.OurContent) != "") != (strings.TrimSpace(sugg.Collision.TheirContent) != "")
+		if strings.TrimSpace(sugg.Resolution.SuggestedCode) == "" && !allowsEmpty {
 			return false, len(group.suggestions), fmt.Errorf("region %s: collision %q has empty replacement",
 				group.regionID, sugg.Collision.Name)
 		}

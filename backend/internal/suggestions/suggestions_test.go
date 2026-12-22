@@ -757,3 +757,60 @@ func TestGenerate_DoesNotReuseStaleOrHashMismatchedSuggestion(t *testing.T) {
 	}
 }
 
+func TestGenerate_ZeroASTCollisionsFallsBackToRegion(t *testing.T) {
+	repoRoot := t.TempDir()
+	absFile := filepath.Join(repoRoot, "helper.cs")
+	content := strings.Join([]string{
+		"public class Helper {",
+		"  public int Compute(int x) {",
+		"<<<<<<< HEAD",
+		"    return x + 1;",
+		"=======",
+		"    return x + 2;",
+		">>>>>>> feature",
+		"  }",
+		"}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(absFile, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parsed := git.ParseConflictRegions(content)
+	contentHash, regionHashes, err := fileutil.RegionContextHashesForFile(absFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFakeOllama(t, "qwen2:1.5b")
+	f.respond = func(map[string]any) (int, string) {
+		return http.StatusOK, `{"explanation":"merged return","suggested_code":"    return x + 3;"}`
+	}
+
+	run := runstate.NewRun()
+	run.RegisterAnalysis(repoRoot, promptcontext.FileAnalysis{
+		Repository:          repoRoot,
+		File:                "helper.cs",
+		ContentHash:         contentHash,
+		ConflictRegions:     parsed.Regions,
+		RegionContextHashes: regionHashes,
+		PromptContext:       promptcontext.PromptContextIR{Context: "class Helper"},
+		SmartDiff:           semantic.SmartDiffResult{}, // 0 AST collisions
+	})
+
+	gen := &Generator{Cfg: f.config("qwen2:1.5b")}
+	result, err := gen.GenerateForFile(context.Background(), run, repoRoot, "helper.cs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Suggestions) != 1 {
+		t.Fatalf("expected 1 region-scoped suggestion, got %d", len(result.Suggestions))
+	}
+	sugg := result.Suggestions[0]
+	if sugg.Collision.Kind != promptcontext.ScopeRegion {
+		t.Errorf("kind = %q, want %q", sugg.Collision.Kind, promptcontext.ScopeRegion)
+	}
+	if sugg.Status != runstate.StatusComplete {
+		t.Errorf("status = %q, want complete (%s)", sugg.Status, sugg.ErrorMessage)
+	}
+}
+

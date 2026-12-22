@@ -62,10 +62,26 @@ func CombineRegionReplacement(
 	// the user made to its replacement before approving.
 	byKey[res.CollisionKey] = res
 
-	// With a single resolution for the region there is nothing to combine:
-	// the replacement already targets the whole region. Preserve the existing
-	// single-collision behavior and do not require suggestion metadata.
+	// With a single resolution for the region, splice it into regionOurs when
+	// suggestion metadata places the collision as a strict subset of the
+	// region (e.g. one colliding function alongside non-colliding additions) so
+	// surrounding code is preserved. Preserve the existing direct-replacement
+	// behavior for whole-region/manual edits and bare variable-value nodes.
 	if len(byKey) <= 1 {
+		if regionOurs := resolveRegionOurs(analysis, res); regionOurs != "" {
+			if sugg, found := run.FindSuggestion(res.Repository, res.File, res.CollisionKey); found &&
+				sugg.Collision.Kind != "Variable" &&
+				strings.TrimSpace(sugg.Collision.OurContent) != "" &&
+				len(strings.TrimSpace(regionOurs)) > len(strings.TrimSpace(sugg.Collision.OurContent)) {
+				if combined, err := patch.SpliceReplacements(regionOurs, []patch.ReplacementEdit{{
+					Old:  sugg.Collision.OurContent,
+					New:  res.Replacement,
+					Line: sugg.Collision.Line,
+				}}); err == nil {
+					return combined, []resolutions.Resolution{res}, nil
+				}
+			}
+		}
 		return res.Replacement, []resolutions.Resolution{res}, nil
 	}
 
@@ -75,15 +91,7 @@ func CombineRegionReplacement(
 	}
 	sort.Strings(keys)
 
-	regionOurs := res.Ours
-	if regionOurs == "" {
-		for _, region := range analysis.ConflictRegions {
-			if fmt.Sprintf("%d", region.Index) == res.RegionID {
-				regionOurs = region.Ours
-				break
-			}
-		}
-	}
+	regionOurs := resolveRegionOurs(analysis, res)
 	if regionOurs == "" {
 		return "", nil, fmt.Errorf("apply: region %s has no stored ours content", res.RegionID)
 	}
@@ -99,7 +107,8 @@ func CombineRegionReplacement(
 		if !found || strings.TrimSpace(sugg.Collision.OurContent) == "" {
 			return "", nil, fmt.Errorf("apply: cannot locate collision %q in region %s; refusing to combine without suggestion metadata", key, res.RegionID)
 		}
-		if strings.TrimSpace(cand.Replacement) == "" {
+		allowsEmpty := (strings.TrimSpace(sugg.Collision.OurContent) != "") != (strings.TrimSpace(sugg.Collision.TheirContent) != "")
+		if strings.TrimSpace(cand.Replacement) == "" && !allowsEmpty {
 			return "", nil, fmt.Errorf("apply: resolution %s has an empty replacement", cand.ID)
 		}
 		edits = append(edits, patch.ReplacementEdit{
@@ -115,6 +124,18 @@ func CombineRegionReplacement(
 		return "", nil, fmt.Errorf("apply: combine region %s: %w", res.RegionID, err)
 	}
 	return combined, participants, nil
+}
+
+func resolveRegionOurs(analysis promptcontext.FileAnalysis, res resolutions.Resolution) string {
+	if res.Ours != "" {
+		return res.Ours
+	}
+	for _, region := range analysis.ConflictRegions {
+		if fmt.Sprintf("%d", region.Index) == res.RegionID {
+			return region.Ours
+		}
+	}
+	return ""
 }
 
 func actionableResolution(res resolutions.Resolution) bool {

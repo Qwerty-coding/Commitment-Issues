@@ -194,3 +194,36 @@ func TestApply_MultiCollisionRegionPreservesEveryCollision(t *testing.T) {
 		}
 	}
 }
+
+func TestCombineRegionReplacement_SingleCollisionPreservesSurroundingCode(t *testing.T) {
+	repo := t.TempDir()
+	file := "single_with_additions.js"
+	content := "<<<<<<< ours\nconst ENABLE_CACHE = true;\nfunction auth(u) {\n    return u.token != null;\n}\n=======\nfunction auth(u) {\n    return u.jwt != null;\n}\n>>>>>>> theirs\n"
+	analysis := makeConflictAnalysis(t, repo, file, content)
+	run := runstate.NewRun()
+
+	regionOurs := "const ENABLE_CACHE = true;\nfunction auth(u) {\n    return u.token != null;\n}\n"
+	analysis.ConflictRegions[0].Ours = regionOurs
+	run.RegisterAnalysis(repo, analysis)
+
+	authSugg := newSuggestion(repo, file, "auth",
+		"function auth(u) {\n    return u.token != null;\n}\n",
+		"function auth(u) {\n    return u.token != null || u.jwt != null;\n}\n", "0")
+	run.SaveSuggestion(repo, authSugg)
+	authRes := run.SaveResolution(newResolution(authSugg,
+		"function auth(u) {\n    return u.token != null || u.jwt != null;\n}\n", time.Now().UTC()))
+
+	combined, participants, err := CombineRegionReplacement(run, analysis, authRes)
+	if err != nil {
+		t.Fatalf("CombineRegionReplacement() error = %v", err)
+	}
+	if !strings.Contains(combined, "const ENABLE_CACHE = true;") {
+		t.Errorf("combined dropped surrounding non-colliding code: %q", combined)
+	}
+	if !strings.Contains(combined, "u.token != null || u.jwt != null") {
+		t.Errorf("combined missing auth replacement: %q", combined)
+	}
+	if len(participants) != 1 {
+		t.Errorf("expected 1 participant, got %d", len(participants))
+	}
+}

@@ -164,5 +164,5 @@ func resolveOpenAICompatible(ctx context.Context, client *http.Client, baseURL, 
 	if err != nil {
 		return nil, err
 	}
-	return parseJSONResponse(content)
+	return parseJSONResponseForCollision(content, collision)
 }

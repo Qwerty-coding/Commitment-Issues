@@ -14,6 +14,12 @@ function normalizePath(p: string): string {
   return process.platform === 'win32' ? posix.toLowerCase() : posix;
 }
 
+function isSameOrSubpath(childPath: string, parentPath: string): boolean {
+  const child = normalizePath(childPath);
+  const parent = normalizePath(parentPath);
+  return child === parent || child.startsWith(parent + '/');
+}
+
 // isPortOpen reports whether something is already listening on a TCP port.
 function isPortOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -43,6 +49,40 @@ export interface MergeRiskSummary {
   theirsOnly: number;
 }
 
+export interface VerificationFinding {
+  check: string;
+  weight: number;
+  details: string;
+}
+
+export interface CollisionSummary {
+  name: string;
+  kind: string;
+  line: number;
+  status: string;
+  explanation?: string;
+  errorMessage?: string;
+  score?: number;
+  findings?: VerificationFinding[];
+}
+
+export interface AnalyzedFileSummary {
+  repository: string;
+  file: string;
+  collisionCount: number;
+  regionCount: number;
+}
+
+export interface ResolutionSummary {
+  id: string;
+  repository: string;
+  file: string;
+  status: string;
+  regionId?: string;
+  revision?: number;
+  errorMessage?: string;
+}
+
 export interface ResolutionResult {
   resolutionId: string;
   repositoryRoot: string;
@@ -56,6 +96,8 @@ export interface ResolutionResult {
   score: number;
   // Every resolution sharing the conflict region; all must be approved before apply.
   regionResolutionIds?: string[];
+  // Per-collision AI explanations and verification findings for this file.
+  collisions: CollisionSummary[];
 }
 
 interface ParsedApiError {
@@ -92,6 +134,8 @@ export class CIServer {
   private ready = false;
   private lastExitCode: number | null = null;
   private port: number;
+  private workspaceRoot: string | null = null;
+  private serverRepoRoot: string | null = null;
   private outputChannel: vscode.OutputChannel;
 
   constructor(private context: vscode.ExtensionContext) {
@@ -104,7 +148,8 @@ export class CIServer {
     const binaryPath = this.findBinary();
     if (!binaryPath) {
       this.outputChannel.appendLine('⚠ commitment-issues binary not found in PATH or settings.');
-      this.outputChannel.appendLine('  Install: curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash');
+      this.outputChannel.appendLine('  macOS/Linux: curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash');
+      this.outputChannel.appendLine('  Or build from source: make build (and set commitmentIssues.binaryPath)');
       vscode.window.showWarningMessage(
         'Commitment Issues: binary not found. Install from GitHub or set commitmentIssues.binaryPath.',
         'Open Settings'
@@ -117,6 +162,8 @@ export class CIServer {
     }
 
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '.';
+    this.workspaceRoot = workspaceRoot;
+    this.serverRepoRoot = null;
     const cfg = getConfig();
     this.port = cfg.serverPort;
     this.lastExitCode = null;
@@ -192,10 +239,11 @@ export class CIServer {
     }
 
     if (existingRepo !== undefined) {
-      if (existingRepo && normalizePath(existingRepo) === normalizePath(workspaceRoot)) {
+      if (existingRepo && isSameOrSubpath(workspaceRoot, existingRepo)) {
         this.ready = true;
+        this.serverRepoRoot = existingRepo;
         this.outputChannel.appendLine(
-          `✓ Reusing the CI server already running on 127.0.0.1:${this.port} (same workspace)`
+          `✓ Reusing the CI server already running on 127.0.0.1:${this.port} (repo: ${existingRepo})`
         );
         return true;
       }
@@ -220,6 +268,27 @@ export class CIServer {
     return false;
   }
 
+  private getWorkspaceRoot(filePath?: string): string | undefined {
+    if (filePath && this.serverRepoRoot && isSameOrSubpath(filePath, this.serverRepoRoot)) {
+      return this.serverRepoRoot;
+    }
+    if (filePath) {
+      const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
+      if (folder) {
+        return folder.uri.fsPath;
+      }
+    }
+    return this.serverRepoRoot ?? this.workspaceRoot ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  }
+
+  private getRelativeFilePath(filePath: string): { workspaceRoot?: string; relPath: string } {
+    const workspaceRoot = this.getWorkspaceRoot(filePath);
+    const relPath = workspaceRoot
+      ? toPosixPath(path.relative(workspaceRoot, filePath))
+      : toPosixPath(filePath);
+    return { workspaceRoot, relPath };
+  }
+
   // compareRefs asks the server for a 3-way comparison of two refs. The server
   // performs all git and AST work; the extension only renders the summary.
   async compareRefs(ours: string, theirs: string): Promise<MergeRiskSummary | null> {
@@ -227,7 +296,7 @@ export class CIServer {
       vscode.window.showWarningMessage('Commitment Issues server is not ready yet. Please wait.');
       return null;
     }
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '.';
+    const workspaceRoot = this.getWorkspaceRoot() ?? '.';
     try {
       const resp = await fetch(`http://127.0.0.1:${this.port}/api/compare`, {
         method: 'POST',
@@ -263,6 +332,12 @@ export class CIServer {
       try {
         const response = await fetch(`http://127.0.0.1:${this.port}/api/repository`);
         if (response.ok || response.status === 400) {
+          if (response.ok) {
+            const body = await response.json().catch(() => ({})) as { data?: { path?: string } };
+            if (body?.data?.path) {
+              this.serverRepoRoot = body.data.path;
+            }
+          }
           this.ready = true;
           this.outputChannel.appendLine(`✓ CI server ready on 127.0.0.1:${this.port}`);
           return;
@@ -278,17 +353,183 @@ export class CIServer {
     );
   }
 
-  async resolveFile(filePath: string): Promise<ResolutionResult | null> {
+  async refreshWorkspace(): Promise<boolean> {
     if (!this.ready) {
-      vscode.window.showWarningMessage('Commitment Issues server is not ready yet. Please wait.');
+      return false;
+    }
+    const workspaceRoot = this.getWorkspaceRoot() ?? '.';
+    try {
+      const resp = await fetch(`http://127.0.0.1:${this.port}/api/analysis/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repositoryRoot: workspaceRoot,
+          file: '',
+        }),
+      });
+      if (!resp.ok) {
+        const err = await parseApiError(resp);
+        this.outputChannel.appendLine(`⚠ Workspace refresh failed: ${err.message ?? resp.status}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      this.outputChannel.appendLine(
+        `⚠ Workspace refresh error: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
+    }
+  }
+
+  async listAnalyses(): Promise<AnalyzedFileSummary[]> {
+    if (!this.ready) {
+      return [];
+    }
+    try {
+      const resp = await fetch(`http://127.0.0.1:${this.port}/api/analysis`);
+      if (!resp.ok) {
+        return [];
+      }
+      const payload = await resp.json() as {
+        success?: boolean;
+        data?: Array<{
+          repository?: string;
+          file?: string;
+          smartDiff?: { collisions?: unknown[] };
+          conflictRegions?: unknown[];
+        }>;
+      };
+      return (payload.data ?? [])
+        .filter((item): item is {
+          repository?: string;
+          file: string;
+          smartDiff?: { collisions?: unknown[] };
+          conflictRegions?: unknown[];
+        } => Boolean(item?.file))
+        .map((item) => ({
+          repository: item.repository ?? this.serverRepoRoot ?? this.workspaceRoot ?? '',
+          file: toPosixPath(item.file),
+          collisionCount: Array.isArray(item.smartDiff?.collisions) ? item.smartDiff.collisions.length : 0,
+          regionCount: Array.isArray(item.conflictRegions) ? item.conflictRegions.length : 0,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  async listResolutions(): Promise<ResolutionSummary[]> {
+    if (!this.ready) {
+      return [];
+    }
+    try {
+      const resp = await fetch(`http://127.0.0.1:${this.port}/api/resolutions`);
+      if (!resp.ok) {
+        return [];
+      }
+      const payload = await resp.json() as {
+        success?: boolean;
+        data?: Array<{
+          id?: string;
+          repository?: string;
+          file?: string;
+          status?: string;
+          regionId?: string;
+          revision?: number;
+          errorMessage?: string;
+        }>;
+      };
+      return (payload.data ?? [])
+        .filter((item): item is {
+          id: string;
+          repository?: string;
+          file: string;
+          status?: string;
+          regionId?: string;
+          revision?: number;
+          errorMessage?: string;
+        } => Boolean(item?.id && item?.file))
+        .map((item) => ({
+          id: item.id,
+          repository: item.repository ?? '',
+          file: toPosixPath(item.file),
+          status: item.status ?? 'proposed',
+          regionId: item.regionId,
+          revision: item.revision,
+          errorMessage: item.errorMessage,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  async getResolutionStatus(resolutionId: string): Promise<string | null> {
+    if (!this.ready) {
+      return null;
+    }
+    try {
+      const resp = await fetch(
+        `http://127.0.0.1:${this.port}/api/resolutions/${encodeURIComponent(resolutionId)}`
+      );
+      if (!resp.ok) {
+        return null;
+      }
+      const payload = await resp.json() as {
+        data?: { status?: string };
+      };
+      return payload.data?.status ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  resolveLocalFilePath(repository: string, relFile: string): string {
+    const base = repository || this.serverRepoRoot || this.workspaceRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '.';
+    return path.resolve(base, relFile);
+  }
+
+  async refreshFile(filePath: string): Promise<boolean> {
+    if (!this.ready) {
+      return false;
+    }
+    const { workspaceRoot, relPath } = this.getRelativeFilePath(filePath);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${this.port}/api/analysis/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repositoryRoot: workspaceRoot ?? '.',
+          file: relPath,
+        }),
+      });
+      if (!resp.ok) {
+        const err = await parseApiError(resp);
+        this.outputChannel.appendLine(`⚠ Analysis refresh failed for ${relPath}: ${err.message ?? resp.status}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      this.outputChannel.appendLine(
+        `⚠ Analysis refresh error for ${relPath}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
+    }
+  }
+
+  async resolveFile(
+    filePath: string,
+    allowRefresh = true,
+    opts?: { silent?: boolean }
+  ): Promise<ResolutionResult | null> {
+    const silent = Boolean(opts?.silent);
+    if (!this.ready) {
+      if (!silent) {
+        vscode.window.showWarningMessage('Commitment Issues server is not ready yet. Please wait.');
+      }
       return null;
     }
 
     try {
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      const relPath = workspaceRoot
-        ? toPosixPath(path.relative(workspaceRoot, filePath))
-        : toPosixPath(filePath);
+      const { relPath } = this.getRelativeFilePath(filePath);
       const normFull = toPosixPath(filePath);
 
       const response = await fetch(
@@ -296,6 +537,12 @@ export class CIServer {
       );
       if (!response.ok) {
         const err = await parseApiError(response);
+        if (allowRefresh && (response.status === 404 || err.code === 'ANALYSIS_NOT_FOUND')) {
+          const refreshed = await this.refreshFile(filePath);
+          if (refreshed) {
+            return this.resolveFile(filePath, false, opts);
+          }
+        }
         throw new Error(err.message ?? `Server returned ${response.status}`);
       }
       const data = await response.json() as {
@@ -303,27 +550,78 @@ export class CIServer {
         data: Array<{
           file: string;
           resolutionId?: string;
+          status?: string;
+          errorMessage?: string;
+          collision?: {
+            name?: string;
+            kind?: string;
+            line?: number;
+          };
           resolution?: {
             suggested_code?: string;
+            explanation?: string;
           };
-          verification?: { score: number };
+          verification?: {
+            score: number;
+            findings?: VerificationFinding[];
+          };
           explanation?: string;
         }>;
       };
 
-      const suggestion = data.data?.find(s => {
+      const matching = (data.data ?? []).filter(s => {
         const sf = toPosixPath(s.file);
         return sf === relPath || sf === normFull || normFull.endsWith('/' + sf);
       });
 
+      const collisions: CollisionSummary[] = matching.map(s => ({
+        name: s.collision?.name ?? 'conflict',
+        kind: s.collision?.kind ?? 'Symbol',
+        line: s.collision?.line ?? 0,
+        status: s.status ?? (s.resolutionId ? 'complete' : 'unknown'),
+        explanation: s.resolution?.explanation ?? s.explanation,
+        errorMessage: s.errorMessage,
+        score: s.verification?.score,
+        findings: s.verification?.findings,
+      }));
+
+      const suggestion = matching.find(s => Boolean(s.resolutionId) && s.status !== 'failed');
       if (!suggestion || !suggestion.resolutionId) {
-        vscode.window.showInformationMessage('No AI resolution available for this file. Try running "ci resolve" first.');
+        const failed = matching.find(s => s.status === 'failed' && s.errorMessage);
+        if (failed?.errorMessage) {
+          if (!silent) {
+            vscode.window.showErrorMessage(`CI resolution failed: ${failed.errorMessage}`);
+          } else {
+            this.outputChannel.appendLine(`⚠ CI resolution failed for ${relPath}: ${failed.errorMessage}`);
+          }
+          return null;
+        }
+        if (!silent) {
+          vscode.window.showInformationMessage('No AI resolution available for this file. Try running "ci resolve" first.');
+        }
         return null;
       }
 
-      return this.previewResolution(suggestion.resolutionId, suggestion.file, filePath, suggestion.verification?.score ?? 0);
+      const preview = await this.previewResolution(
+        suggestion.resolutionId,
+        suggestion.file,
+        filePath,
+        suggestion.verification?.score ?? 0,
+        allowRefresh,
+        collisions,
+        silent
+      );
+      if (preview === 'STALE_REFRESHED') {
+        return this.resolveFile(filePath, false, opts);
+      }
+      return preview;
     } catch (err) {
-      vscode.window.showErrorMessage(`CI resolution error: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!silent) {
+        vscode.window.showErrorMessage(`CI resolution error: ${msg}`);
+      } else {
+        this.outputChannel.appendLine(`⚠ CI resolution error for ${filePath}: ${msg}`);
+      }
       return null;
     }
   }
@@ -332,8 +630,11 @@ export class CIServer {
     resolutionId: string,
     file: string,
     localFilePath: string,
-    score: number
-  ): Promise<ResolutionResult | null> {
+    score: number,
+    allowStaleRefresh = false,
+    collisions: CollisionSummary[] = [],
+    silent = false
+  ): Promise<ResolutionResult | 'STALE_REFRESHED' | null> {
     try {
       const getRes = await fetch(`http://127.0.0.1:${this.port}/api/resolutions/${encodeURIComponent(resolutionId)}`);
       if (!getRes.ok) {
@@ -361,6 +662,12 @@ export class CIServer {
       });
       if (!preview.ok) {
         const err = await parseApiError(preview);
+        if (allowStaleRefresh && err.code === 'STALE_FILE') {
+          const refreshed = await this.refreshFile(localFilePath);
+          if (refreshed) {
+            return 'STALE_REFRESHED';
+          }
+        }
         throw new Error(`Preview failed: ${err.message ?? preview.status}`);
       }
       const previewData = await preview.json() as {
@@ -380,9 +687,15 @@ export class CIServer {
         diff: previewData.unifiedDiff ?? '',
         score,
         regionResolutionIds: previewData.regionResolutionIds,
+        collisions,
       };
     } catch (err) {
-      vscode.window.showErrorMessage(`CI resolution error: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!silent) {
+        vscode.window.showErrorMessage(`CI resolution error: ${msg}`);
+      } else {
+        this.outputChannel.appendLine(`⚠ CI resolution error for ${localFilePath}: ${msg}`);
+      }
       return null;
     }
   }
@@ -498,13 +811,16 @@ export class CIServer {
     for (const name of ['ci', 'commitment-issues']) {
       try {
         const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
-        const result = cp.execFileSync(
+        const lines = cp.execFileSync(
           cmd,
           [name],
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
-        ).trim().split('\n')[0].trim();
-        if (result && isExistingFile(result)) {
-          return result;
+        ).split(/\r?\n/);
+        for (const line of lines) {
+          const candidate = line.trim();
+          if (candidate && isExistingFile(candidate)) {
+            return candidate;
+          }
         }
       } catch {
         // not found in PATH
@@ -516,6 +832,10 @@ export class CIServer {
       }
     }
     return null;
+  }
+
+  isReady(): boolean {
+    return this.ready;
   }
 
   getBaseURL(): string {

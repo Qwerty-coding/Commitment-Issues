@@ -48,10 +48,11 @@ jobs:
           node-version: '24'
           cache: 'npm'
           cache-dependency-path: vscode-extension/package-lock.json
-      - name: Lint and Compile VS Code Extension
+      - name: Lint, Test, and Compile VS Code Extension
         working-directory: vscode-extension
         run: |
           npm ci
           npm audit --omit=dev --audit-level=high
           npm run lint
+          npm test
           npm run compile

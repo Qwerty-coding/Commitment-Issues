@@ -28,6 +28,15 @@ type aiResolutionWire struct {
 	ConfidenceScore *int    `json:"confidence_score,omitempty"`
 }
 
+// AllowsEmptyResolution reports whether a conflict allows an empty
+// replacement — specifically when exactly one side (ours or theirs) is empty,
+// representing a deletion vs. addition/modification conflict.
+func AllowsEmptyResolution(collision semantic.DiffItem) bool {
+	hasOurs := strings.TrimSpace(collision.OurContent) != ""
+	hasTheirs := strings.TrimSpace(collision.TheirContent) != ""
+	return hasOurs != hasTheirs
+}
+
 // ValidateResponse enforces the canonical response schema:
 //   - explanation: required, non-empty
 //   - suggested_code: required, non-empty (for successful resolutions)
@@ -38,13 +47,19 @@ type aiResolutionWire struct {
 // Invalid responses are typed, non-retryable errors: no amount of retrying
 // fixes a schema violation.
 func ValidateResponse(res *AIResolutionResponse) error {
+	return ValidateResponseForCollision(res, semantic.DiffItem{})
+}
+
+// ValidateResponseForCollision enforces the canonical response schema while
+// permitting an empty suggested_code when AllowsEmptyResolution(collision) is true.
+func ValidateResponseForCollision(res *AIResolutionResponse, collision semantic.DiffItem) error {
 	if res == nil {
 		return NewError(CodeSchemaInvalid, false, "provider returned no resolution")
 	}
 	if strings.TrimSpace(res.Explanation) == "" {
 		return NewError(CodeSchemaInvalid, false, "response schema invalid: explanation is required and must be non-empty")
 	}
-	if strings.TrimSpace(res.SuggestedCode) == "" {
+	if strings.TrimSpace(res.SuggestedCode) == "" && !AllowsEmptyResolution(collision) {
 		return NewError(CodeSchemaInvalid, false, "response schema invalid: suggested_code is required and must be non-empty")
 	}
 	if res.Confidence < 0 || res.Confidence > 100 {
@@ -57,6 +72,10 @@ func ValidateResponse(res *AIResolutionResponse) error {
 // AIResolutionResponse. It tolerates fenced ```json blocks, which small local
 // models frequently emit despite the response_format instruction.
 func parseJSONResponse(rawText string) (*AIResolutionResponse, error) {
+	return parseJSONResponseForCollision(rawText, semantic.DiffItem{})
+}
+
+func parseJSONResponseForCollision(rawText string, collision semantic.DiffItem) (*AIResolutionResponse, error) {
 	rawText = strings.TrimSpace(rawText)
 	rawText = strings.TrimPrefix(rawText, "```json")
 	rawText = strings.TrimPrefix(rawText, "```")
@@ -83,7 +102,7 @@ func parseJSONResponse(rawText string) (*AIResolutionResponse, error) {
 	if wire.ConfidenceScore != nil {
 		res.Confidence = *wire.ConfidenceScore
 	}
-	if err := ValidateResponse(res); err != nil {
+	if err := ValidateResponseForCollision(res, collision); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -147,7 +166,7 @@ func ResolveCollisionWithRetry(ctx context.Context, cfg Config, resolver Resolve
 		cancel()
 
 		if err == nil {
-			if validateErr := ValidateResponse(res); validateErr != nil {
+			if validateErr := ValidateResponseForCollision(res, collision); validateErr != nil {
 				return nil, validateErr
 			}
 			return res, nil

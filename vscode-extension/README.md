@@ -11,6 +11,7 @@ Install the `commitment-issues` binary first:
 # macOS/Linux
 curl -fsSL https://raw.githubusercontent.com/devlup-labs/Commitment-Issues/main/install.sh | bash
 
+# Or download the Windows binary from GitHub Releases and set commitmentIssues.binaryPath
 # Or build from source
 make build
 ```
@@ -21,7 +22,10 @@ make build
 2. Open a conflicted file — the extension auto-detects conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
 3. Click the **$(git-merge) CI** button in the editor title bar, or run:
    - `CI: Resolve Conflict in Current File` from the Command Palette.
-4. Review the proposed diff in the side-by-side viewer and confirm applying it (or set `commitmentIssues.autoApplyAboveThreshold` to `true` to apply automatically when the verification score meets `commitmentIssues.minVerificationScore`).
+4. Review the proposed changes in the **CI Review** panel (shows per-collision AI explanations, verification findings, and an **Upcoming Output** / **Unified Diff** toggle), then click **Apply Resolution** (or **Open Upcoming File**, **Open Diff View**, or **Open Web UI**).
+5. In the **Source Control** sidebar, expand **Commitment Issues — Conflicts** to see all conflicted files in the repo, their collision counts, and live resolution status (**Refresh Scan**, **Prepare All**, and **Open Web UI** are in the view header).
+
+Each file keeps its own review panel, and focusing a panel or refreshing the sidebar syncs resolution status against the local analysis server (including changes applied from the Web UI at `http://127.0.0.1:8081`).
 
 ## Configuration
 

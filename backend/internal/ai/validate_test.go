@@ -90,6 +90,32 @@ func TestValidateResponse_Boundaries(t *testing.T) {
 	}
 }
 
+func TestParseJSONResponseForCollision_EmptyDeletion(t *testing.T) {
+	emptySide := semantic.DiffItem{
+		Type:         "COLLISION",
+		Kind:         "Region",
+		OurContent:   "",
+		TheirContent: "console.log('added');",
+	}
+	res, err := parseJSONResponseForCollision(`{"explanation":"keep deletion","suggested_code":""}`, emptySide)
+	if err != nil {
+		t.Fatalf("empty suggested_code should be valid when one side is empty: %v", err)
+	}
+	if res.SuggestedCode != "" {
+		t.Errorf("expected empty suggested_code, got %q", res.SuggestedCode)
+	}
+
+	bothNonEmpty := semantic.DiffItem{
+		Type:         "COLLISION",
+		Kind:         "Region",
+		OurContent:   "a = 1",
+		TheirContent: "a = 2",
+	}
+	if _, err := parseJSONResponseForCollision(`{"explanation":"empty","suggested_code":""}`, bothNonEmpty); err == nil {
+		t.Fatal("empty suggested_code must still be rejected when both sides are non-empty")
+	}
+}
+
 func TestReadBodyLimited_RejectsOversized(t *testing.T) {
 	if _, err := readBodyLimited(strings.NewReader(strings.Repeat("x", 100)), 50); err == nil {
 		t.Fatalf("oversized body must be rejected")

@@ -107,7 +107,8 @@ func (g *GeminiResolver) ResolveCollision(ctx context.Context, collision semanti
 		Candidates []struct {
 			Content struct {
 				Parts []struct {
-					Text string `json:"text"`
+					Text    string `json:"text"`
+					Thought bool   `json:"thought,omitempty"`
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
@@ -119,5 +120,19 @@ func (g *GeminiResolver) ResolveCollision(ctx context.Context, collision semanti
 		return nil, NewError(CodeEmptyResponse, false, "gemini returned empty response")
 	}
 
-	return parseJSONResponse(parsed.Candidates[0].Content.Parts[0].Text)
+	// Thinking/reasoning models (Gemini 2.5+/3+/4+) may emit thought parts
+	// before the final JSON answer; skip parts marked thought=true.
+	var answerText string
+	for _, p := range parsed.Candidates[0].Content.Parts {
+		if p.Thought || strings.TrimSpace(p.Text) == "" {
+			continue
+		}
+		answerText = p.Text
+		break
+	}
+	if answerText == "" {
+		return nil, NewError(CodeEmptyResponse, false, "gemini returned empty response")
+	}
+
+	return parseJSONResponseForCollision(answerText, collision)
 }

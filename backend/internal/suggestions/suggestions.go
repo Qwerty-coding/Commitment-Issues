@@ -161,7 +161,8 @@ func (g *Generator) generate(ctx context.Context, run *runstate.Run, analyses []
 		reusable []runstate.Suggestion
 	)
 	for _, analysis := range analyses {
-		for _, collision := range analysis.SmartDiff.Collisions {
+		targets := promptcontext.ResolutionTargets(analysis.File, analysis.ConflictRegions, analysis.SmartDiff.Collisions)
+		for _, collision := range targets {
 			key := collisionKey(collision)
 			if stored, ok := reusableSuggestion(run, analysis, key); ok {
 				reusable = append(reusable, stored)
@@ -495,12 +496,12 @@ func (g *Generator) recordHistory(ctx context.Context, run *runstate.Run, analys
 	}
 }
 
-// countCollisions counts collisions across every analyzed file of a repo.
+// countCollisions counts resolution targets across every analyzed file of a repo.
 func countCollisions(run *runstate.Run, repoRoot string) int {
 	total := 0
 	for _, analysis := range run.AllAnalyses() {
 		if analysis.Repository == repoRoot {
-			total += len(analysis.SmartDiff.Collisions)
+			total += len(promptcontext.ResolutionTargets(analysis.File, analysis.ConflictRegions, analysis.SmartDiff.Collisions))
 		}
 	}
 	return total

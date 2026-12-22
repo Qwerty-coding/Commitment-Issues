@@ -14,5 +14,5 @@
     "node": true,
     "es2022": true
   },
-  "ignorePatterns": ["out/**", "node_modules/**"]
+  "ignorePatterns": ["out/**", "out-test/**", "node_modules/**"]
 }

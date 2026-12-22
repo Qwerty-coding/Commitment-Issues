@@ -44,19 +44,96 @@
         "icon": "$(git-merge)"
       },
       {
+        "command": "commitmentIssues.applyResolution",
+        "title": "CI: Apply Proposed Resolution",
+        "icon": "$(check)"
+      },
+      {
+        "command": "commitmentIssues.viewProposedOutput",
+        "title": "CI: View Upcoming Output",
+        "icon": "$(file-code)"
+      },
+      {
         "command": "commitmentIssues.previewMergeRisk",
         "title": "CI: Preview Merge Risk for Branch"
+      },
+      {
+        "command": "commitmentIssues.openWebUI",
+        "title": "CI: Open Analysis Web UI",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "commitmentIssues.refreshConflicts",
+        "title": "CI: Refresh Conflicts",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "commitmentIssues.prepareAllConflicts",
+        "title": "CI: Prepare All Conflicts (Review Only)",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "commitmentIssues.openConflictFile",
+        "title": "CI: Open Conflict"
       },
       {
         "command": "commitmentIssues.restartServer",
         "title": "CI: Restart Analysis Server"
       }
     ],
+    "views": {
+      "scm": [
+        {
+          "id": "commitmentIssues.conflicts",
+          "name": "Commitment Issues — Conflicts"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "commitmentIssues.conflicts",
+        "contents": "No analyzed conflicts yet.\n[Refresh Scan](command:commitmentIssues.refreshConflicts)\n[Open Web UI](command:commitmentIssues.openWebUI)"
+      }
+    ],
     "menus": {
+      "view/title": [
+        {
+          "command": "commitmentIssues.refreshConflicts",
+          "when": "view == commitmentIssues.conflicts",
+          "group": "navigation@1"
+        },
+        {
+          "command": "commitmentIssues.prepareAllConflicts",
+          "when": "view == commitmentIssues.conflicts",
+          "group": "navigation@2"
+        },
+        {
+          "command": "commitmentIssues.openWebUI",
+          "when": "view == commitmentIssues.conflicts",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "commitmentIssues.resolveConflict",
+          "when": "view == commitmentIssues.conflicts && viewItem == conflictFile",
+          "group": "inline"
+        }
+      ],
       "editor/title": [
         {
           "command": "commitmentIssues.resolveConflict",
           "when": "resourceScheme == file",
+          "group": "navigation"
+        },
+        {
+          "command": "commitmentIssues.applyResolution",
+          "when": "commitmentIssues.hasPendingResolution",
+          "group": "navigation"
+        },
+        {
+          "command": "commitmentIssues.viewProposedOutput",
+          "when": "resourceScheme == ci-proposed && commitmentIssues.hasPendingResolution",
           "group": "navigation"
         }
       ],
@@ -66,7 +143,24 @@
           "when": "editorIsOpen"
         },
         {
+          "command": "commitmentIssues.applyResolution",
+          "when": "commitmentIssues.hasPendingResolution"
+        },
+        {
+          "command": "commitmentIssues.viewProposedOutput",
+          "when": "commitmentIssues.hasPendingResolution"
+        },
+        {
           "command": "commitmentIssues.previewMergeRisk"
+        },
+        {
+          "command": "commitmentIssues.openWebUI"
+        },
+        {
+          "command": "commitmentIssues.refreshConflicts"
+        },
+        {
+          "command": "commitmentIssues.prepareAllConflicts"
         },
         {
           "command": "commitmentIssues.restartServer"
@@ -121,7 +215,8 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src --ext ts"
+    "lint": "eslint src test --ext ts",
+    "test": "tsc -p tsconfig.test.json && node --test \"out-test/test/*.test.js\""
   },
   "devDependencies": {
     "@types/vscode": "^1.80.0",

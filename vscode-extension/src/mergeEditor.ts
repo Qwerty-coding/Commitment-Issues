@@ -18,14 +18,20 @@ export function registerMergeEditorProvider(context: vscode.ExtensionContext): v
     onDidChange: didChangeEmitter.event,
     provideTextDocumentContent: (uri: vscode.Uri) => previewContents.get(uri.toString()) ?? '',
   });
-  context.subscriptions.push(disposable, didChangeEmitter);
+  context.subscriptions.push({
+    dispose: () => {
+      providerRegistered = false;
+      previewContents.clear();
+      disposable.dispose();
+    },
+  });
 }
 
-export async function showResolutionDiff(
+function storeProposedContent(
   documentUri: vscode.Uri,
   proposedContent: string,
   score: number
-): Promise<void> {
+): vscode.Uri {
   const proposedUri = vscode.Uri.from({
     scheme: SCHEME,
     path: '/' + path.basename(documentUri.fsPath),
@@ -40,6 +46,24 @@ export async function showResolutionDiff(
   }
   previewContents.set(proposedUri.toString(), proposedContent);
   didChangeEmitter.fire(proposedUri);
+  return proposedUri;
+}
+
+export async function showProposedFile(
+  documentUri: vscode.Uri,
+  proposedContent: string,
+  score: number
+): Promise<void> {
+  const proposedUri = storeProposedContent(documentUri, proposedContent, score);
+  await vscode.window.showTextDocument(proposedUri, { preview: false });
+}
+
+export async function showResolutionDiff(
+  documentUri: vscode.Uri,
+  proposedContent: string,
+  score: number
+): Promise<void> {
+  const proposedUri = storeProposedContent(documentUri, proposedContent, score);
 
   await vscode.commands.executeCommand(
     'vscode.diff',
