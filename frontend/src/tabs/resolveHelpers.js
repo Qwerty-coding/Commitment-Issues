@@ -23,6 +23,8 @@ export function statusLabel(status) {
       return 'Stale'
     case 'failed':
       return 'Failed'
+    case 'no_suggestion':
+      return 'No suggestion'
     case 'validation_failed':
       return 'Validation failed'
     case 'complete':
@@ -86,30 +88,299 @@ export function findMatchingCollision(analysisList, item) {
   const targetIdentity = item.collision?.identity
   const targetName = item.collision?.name
   const targetKind = item.collision?.kind
+  const targetLine = item.collision?.line
 
   return (
     collisions.find((c) => targetIdentity && c.identity === targetIdentity) ||
+    collisions.find(
+      (c) =>
+        targetName &&
+        c.name === targetName &&
+        (!targetKind || c.kind === targetKind) &&
+        (!targetLine || c.line === targetLine),
+    ) ||
     collisions.find((c) => targetName && c.name === targetName && (!targetKind || c.kind === targetKind)) ||
     null
   )
 }
 
+export function findMatchingRegion(analysisList, item) {
+  if (!Array.isArray(analysisList) || !item) return null
+  const analysis = analysisList.find((a) => a.file === item.file)
+  const regions = analysis?.conflictRegions || []
+  if (regions.length === 0) return null
+  if (item.regionId !== undefined && item.regionId !== '') {
+    const exact = regions.find((r) => String(r.index) === String(item.regionId))
+    if (exact) return exact
+  }
+  return null
+}
+
+/**
+ * Ensures every conflict region from /api/analysis stays visible even when
+ * /api/suggestions omitted it (e.g. concurrent request deduping), had no
+ * suggestion, or failed. Unmatched suggestions are also preserved.
+ */
+export function mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter = '') {
+  const safeSuggestions = Array.isArray(suggestions) ? suggestions : []
+  const safeAnalyses = Array.isArray(analysisList)
+    ? (fileFilter ? analysisList.filter((a) => a.file === fileFilter) : analysisList)
+    : []
+
+  if (safeAnalyses.length === 0) return safeSuggestions
+
+  const matchedIndexes = new Set()
+  const merged = []
+
+  for (const analysis of safeAnalyses) {
+    const regions = analysis?.conflictRegions || []
+    for (const region of regions) {
+      const regionId = String(region.index)
+      const sugIdx = safeSuggestions.findIndex(
+        (s, idx) => !matchedIndexes.has(idx) && s.file === analysis.file && String(s.regionId ?? '') === regionId,
+      )
+      if (sugIdx >= 0) {
+        matchedIndexes.add(sugIdx)
+        merged.push(safeSuggestions[sugIdx])
+      } else {
+        merged.push({
+          id: `${analysis.repository || ''}|${analysis.file}|region_${region.index}|${region.startLine}-${region.endLine}`,
+          file: analysis.file,
+          repository: analysis.repository || '',
+          collisionKey: `${analysis.file}||Region|region_${region.index}|${region.startLine}-${region.endLine}`,
+          regionId,
+          status: 'no_suggestion',
+          collision: {
+            type: 'COLLISION',
+            kind: 'Region',
+            name: `region_${region.index}`,
+            line: region.startLine,
+            base_content: region.base || '',
+            our_content: region.ours || '',
+            their_content: region.theirs || '',
+          },
+          resolution: null,
+        })
+      }
+    }
+  }
+
+  // Keep any suggestion that did not match an analysis conflict region (e.g.
+  // failed suggestions or collision-only analyses without marker regions).
+  safeSuggestions.forEach((s, idx) => {
+    if (!matchedIndexes.has(idx)) {
+      merged.push(s)
+    }
+  })
+
+  return merged
+}
+
+const CALLABLE_DECL_PATTERNS = [
+  /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/,
+  /^\s*class\s+([A-Za-z_]\w*)\b/,
+  /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/,
+  /^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(/,
+]
+
+const VAR_DECL_PATTERNS = [
+  /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/,
+  /^\s*([A-Z_][A-Z0-9_]*)\s*=/,
+]
+
+function extractNamesFromCode(code, patterns) {
+  if (!code) return []
+  const seen = new Set()
+  const out = []
+  for (const line of String(code).split('\n')) {
+    for (const re of patterns) {
+      const m = line.match(re)
+      if (m && m[1] && !seen.has(m[1])) {
+        seen.add(m[1])
+        out.push(m[1])
+      }
+    }
+  }
+  return out
+}
+
+function findEnclosingASTFunction(analysis, regionCode) {
+  if (!analysis || !regionCode) return ''
+  const snippetLines = String(regionCode)
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 12 && !l.startsWith('#') && !l.startsWith('//') && !l.startsWith('/*'))
+
+  if (snippetLines.length === 0) return ''
+
+  const asts = [analysis.ourAst || analysis.OurAST, analysis.theirAst || analysis.TheirAST]
+  for (const ast of asts) {
+    const fns = (ast?.functions || []).filter((fn) => fn.kind !== 'Class' && fn.content)
+    let best = null
+    for (const fn of fns) {
+      if (snippetLines.some((line) => fn.content.includes(line))) {
+        const span =
+          fn.endLine && fn.line && fn.endLine >= fn.line
+            ? fn.endLine - fn.line
+            : fn.content.split('\n').length
+        if (!best || span < best.span) {
+          best = { name: fn.name, span }
+        }
+      }
+    }
+    if (best?.name) return best.name
+  }
+  return ''
+}
+
+/**
+ * Derives a human-readable function/symbol label from real API data when
+ * /api/suggestions emits synthetic "region_N" target names.
+ */
+export function getConflictDisplayName(item, analysisList) {
+  const rawName = item?.collision?.name || ''
+  if (rawName && item?.collision?.kind !== 'Region' && !/^region_\d+$/.test(rawName)) {
+    return rawName
+  }
+
+  const analysis = Array.isArray(analysisList) ? analysisList.find((a) => a.file === item?.file) : null
+  const region = findMatchingRegion(analysisList, item)
+  const ours = item?.collision?.our_content || region?.ours || ''
+  const theirs = item?.collision?.their_content || region?.theirs || ''
+  const base = item?.collision?.base_content || region?.base || ''
+
+  const ourDecls = extractNamesFromCode(ours, CALLABLE_DECL_PATTERNS)
+  const theirDecls = extractNamesFromCode(theirs, CALLABLE_DECL_PATTERNS)
+
+  // Single callable/class declared in Ours/Theirs.
+  if (ourDecls.length === 1 && theirDecls.length === 1) {
+    return ourDecls[0] === theirDecls[0] ? ourDecls[0] : `${ourDecls[0]} / ${theirDecls[0]}`
+  }
+  if (ourDecls.length === 1 && theirDecls.length === 0) return ourDecls[0]
+  if (theirDecls.length === 1 && ourDecls.length === 0) return theirDecls[0]
+
+  // Multiple declarations inside one region (e.g. sampleConflict.js): prefer colliding function.
+  const combinedDecls = [...new Set([...ourDecls, ...theirDecls])]
+  if (combinedDecls.length > 0) {
+    const collidingFns = (analysis?.smartDiff?.collisions || []).filter(
+      (c) => (c.kind === 'Function' || c.kind === 'Method') && combinedDecls.includes(c.name),
+    )
+    if (collidingFns.length > 0) {
+      return collidingFns.length === 1
+        ? collidingFns[0].name
+        : `${collidingFns[0].name} (+${collidingFns.length - 1})`
+    }
+    return combinedDecls.length === 1 ? combinedDecls[0] : `${combinedDecls[0]} (+${combinedDecls.length - 1})`
+  }
+
+  // No declaration inside the hunk: find the enclosing AST function via real content match.
+  const enclosing =
+    findEnclosingASTFunction(analysis, ours) ||
+    findEnclosingASTFunction(analysis, theirs) ||
+    findEnclosingASTFunction(analysis, base)
+  if (enclosing) return enclosing
+
+  // Module-level variables/constants.
+  const varNames = [
+    ...new Set([
+      ...extractNamesFromCode(ours, VAR_DECL_PATTERNS),
+      ...extractNamesFromCode(theirs, VAR_DECL_PATTERNS),
+    ]),
+  ]
+  if (varNames.length > 0) {
+    return varNames.length === 1 ? varNames[0] : `${varNames[0]} (+${varNames.length - 1})`
+  }
+
+  return rawName || item?.collisionKey || 'Conflict'
+}
+
 export function getRegionSides(item, resolution, analysisList) {
   const matched = findMatchingCollision(analysisList, item)
+  const region = findMatchingRegion(analysisList, item)
   return {
-    base: resolution?.base ?? matched?.base_content ?? item?.collision?.base_content ?? '',
-    ours: resolution?.ours ?? matched?.our_content ?? item?.collision?.our_content ?? '',
-    theirs: resolution?.theirs ?? matched?.their_content ?? item?.collision?.their_content ?? '',
+    base: resolution?.base ?? region?.base ?? matched?.base_content ?? item?.collision?.base_content ?? '',
+    ours: resolution?.ours ?? region?.ours ?? matched?.our_content ?? item?.collision?.our_content ?? '',
+    theirs: resolution?.theirs ?? region?.theirs ?? matched?.their_content ?? item?.collision?.their_content ?? '',
   }
 }
 
-export function extractGraphNeighbors(graph, item) {
+/**
+ * Computes 0-based line indices that differ between Ours and Theirs (or against
+ * Base when non-empty). Falls back to line-multiset comparison for very large
+ * regions so the UI stays responsive.
+ */
+function lcsChangedIndices(aLines, bLines) {
+  const n = aLines.length
+  const m = bLines.length
+  const changed = new Set()
+
+  if (n * m > 250_000) {
+    const bCounts = new Map()
+    for (const line of bLines) {
+      bCounts.set(line, (bCounts.get(line) || 0) + 1)
+    }
+    for (let i = 0; i < n; i++) {
+      const count = bCounts.get(aLines[i]) || 0
+      if (count > 0) bCounts.set(aLines[i], count - 1)
+      else changed.add(i)
+    }
+    return changed
+  }
+
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      if (aLines[i] === bLines[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1]
+      }
+    }
+  }
+
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (aLines[i] === bLines[j]) {
+      i++
+      j++
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      changed.add(i)
+      i++
+    } else {
+      j++
+    }
+  }
+  while (i < n) {
+    changed.add(i)
+    i++
+  }
+  return changed
+}
+
+export function computeChangedLines(ours, theirs, base = '') {
+  const oursLines = ours ? String(ours).split('\n') : []
+  const theirsLines = theirs ? String(theirs).split('\n') : []
+  if (base) {
+    const baseLines = String(base).split('\n')
+    return {
+      oursChanged: lcsChangedIndices(oursLines, baseLines),
+      theirsChanged: lcsChangedIndices(theirsLines, baseLines),
+    }
+  }
+  return {
+    oursChanged: lcsChangedIndices(oursLines, theirsLines),
+    theirsChanged: lcsChangedIndices(theirsLines, oursLines),
+  }
+}
+
+export function extractGraphNeighbors(graph, item, displayName = '') {
   const nodes = graph?.nodes || []
   const edges = graph?.edges || []
   if (!nodes.length || !item) return { node: null, incoming: [], outgoing: [] }
 
   const targetIdentity = item.collision?.identity || ''
-  const targetName = item.collision?.name || ''
+  const targetName = (item.collision?.kind === 'Region' && displayName ? displayName : item.collision?.name) || ''
   const targetFile = item.file || ''
 
   const node =

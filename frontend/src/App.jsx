@@ -8,7 +8,12 @@ import Compare from './tabs/compare'
 import ErrorBoundary from './components/ErrorBoundary'
 import NotFound from './components/NotFound'
 
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { BrowserRouter, Navigate, Routes, Route, useLocation } from 'react-router-dom'
+
+function RedirectToResolve() {
+  const { search } = useLocation()
+  return <Navigate to={`/resolve${search}`} replace />
+}
 
 function App() {
   return (
@@ -22,14 +27,13 @@ function App() {
               <Routes>
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/resolve" element={<Resolve />} />
-                <Route path="/suggestions" element={<Resolve initialView="workspace" />} />
-                <Route path="/conflicts" element={<Resolve initialView="conflicts" />} />
-                <Route path="/treediff" element={<Resolve initialView="treediff" />} />
+                <Route path="/suggestions" element={<Resolve />} />
+                <Route path="/conflicts" element={<RedirectToResolve />} />
+                <Route path="/treediff" element={<RedirectToResolve />} />
                 <Route
                   path="/context"
                   element={
                     <Resolve
-                      initialView="workspace"
                       initialInspectorOpen={true}
                       initialInspectorTab="context"
                     />

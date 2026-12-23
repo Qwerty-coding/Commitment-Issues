@@ -1,9 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import Suggestions from './suggestions'
 import Resolve from './resolve'
-import { formatDuration } from './resolveHelpers'
+import {
+  computeChangedLines,
+  formatDuration,
+  getConflictDisplayName,
+  mergeConflictsWithSuggestions,
+} from './resolveHelpers'
 
 const mockSuggestions = [
   {
@@ -46,6 +51,20 @@ beforeEach(() => {
         json: async () => ({ success: true, data: mockSuggestions, meta: { total: 1, failed: 0 } }),
       })
     }
+    if (urlStr.includes('/api/resolutions/res-1/preview')) {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: {
+            ...mockResolution,
+            status: 'previewed',
+            previewDiff: '@@ -1 +1 @@\n-old\n+new',
+          },
+          proposedContent: 'new',
+        }),
+      })
+    }
     if (urlStr.includes('/api/resolutions/res-1/approve')) {
       return Promise.resolve({
         ok: true,
@@ -61,7 +80,13 @@ beforeEach(() => {
         json: async () => ({ success: true, data: mockResolution }),
       })
     }
-    return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    if (urlStr.includes('/api/analysis')) {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ success: true, data: [] }),
+      })
+    }
+    return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
   })
 })
 
@@ -83,7 +108,7 @@ describe('Suggestions / Resolve Workspace', () => {
     expect(screen.getByText(/Unified both addition and multiplication/i)).toBeInTheDocument()
   })
 
-  it('allows approving a suggested resolution', async () => {
+  it('requires Preview Diff before enabling Explicitly Approve', async () => {
     render(
       <MemoryRouter>
         <Suggestions />
@@ -91,6 +116,11 @@ describe('Suggestions / Resolve Workspace', () => {
     )
 
     const approveBtn = await screen.findByRole('button', { name: /Explicitly Approve/i })
+    expect(approveBtn).toBeDisabled()
+
+    fireEvent.click(screen.getByRole('button', { name: /Preview Diff/i }))
+    await waitFor(() => expect(approveBtn).toBeEnabled())
+
     fireEvent.click(approveBtn)
 
     await waitFor(() => {
@@ -147,7 +177,10 @@ describe('Suggestions / Resolve Workspace', () => {
           json: async () => ({ success: true, data: verifiedSuggestion, meta: { total: 1, failed: 0 } }),
         })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     render(
@@ -198,7 +231,10 @@ describe('Suggestions / Resolve Workspace', () => {
           json: async () => ({ success: true, data: [persistedEditedRes] }),
         })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     render(
@@ -243,7 +279,10 @@ describe('Suggestions / Resolve Workspace', () => {
           json: async () => ({ success: true, data: [approvedRes] }),
         })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     const { container } = render(
@@ -255,7 +294,7 @@ describe('Suggestions / Resolve Workspace', () => {
     await waitFor(() => expect(screen.getByText(/Check score: 95\/100/i)).toBeInTheDocument())
     expect(screen.getByRole('button', { name: /Apply Patch/i })).toBeEnabled()
 
-    fireEvent.click(screen.getByRole('button', { name: /Edit Before Approving/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Edit$/i }))
     const textarea = container.querySelector('textarea.resolution-edit-area')
     fireEvent.change(textarea, { target: { value: 'function calculate(x) { return x * 3; }' } })
 
@@ -263,6 +302,7 @@ describe('Suggestions / Resolve Workspace', () => {
     expect(screen.getByText(/Result changed after approval/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Apply Patch/i })).toBeDisabled()
     expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Done Editing/i })).toBeInTheDocument()
   })
 
   it('updates resolution and sibling appliedResolutionIds on Apply Patch', async () => {
@@ -305,7 +345,10 @@ describe('Suggestions / Resolve Workspace', () => {
           }),
         })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     render(
@@ -341,7 +384,10 @@ describe('Suggestions / Resolve Workspace', () => {
       if (urlStr.includes('/api/resolutions')) {
         return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [revertedRes] }) })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     render(
@@ -391,7 +437,10 @@ describe('Suggestions / Resolve Workspace', () => {
           }),
         })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     const { container } = render(
@@ -406,6 +455,13 @@ describe('Suggestions / Resolve Workspace', () => {
     fireEvent.change(textarea, { target: { value: 'customMerged()' } })
     fireEvent.click(screen.getByRole('button', { name: /Preview Edited Patch/i }))
 
+    await waitFor(() => {
+      expect(container.querySelector('.resolve-diff-view')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Use ours/i })).not.toBeInTheDocument()
+    })
+
+    // Return from diff preview back to Result and verify the edited replacement is shown.
+    fireEvent.click(screen.getByRole('button', { name: /Back to Result/i }))
     await waitFor(() => {
       expect(container.querySelector('.ai-suggestion-block pre')?.textContent).toContain('customMerged()')
     })
@@ -441,7 +497,7 @@ describe('Suggestions / Resolve Workspace', () => {
 
     render(
       <MemoryRouter initialEntries={['/context?file=src/calc.js']}>
-        <Resolve initialView="workspace" initialInspectorOpen={true} initialInspectorTab="context" />
+        <Resolve initialInspectorOpen={true} initialInspectorTab="context" />
       </MemoryRouter>
     )
 
@@ -488,7 +544,7 @@ describe('Suggestions / Resolve Workspace', () => {
     )
   })
 
-  it('requires approval and a second Enter before applying from the keyboard', async () => {
+  it('requires preview, approval, and a second Enter before applying from the keyboard', async () => {
     render(
       <MemoryRouter>
         <Suggestions />
@@ -496,15 +552,33 @@ describe('Suggestions / Resolve Workspace', () => {
     )
     await screen.findAllByText('src/calc.js')
 
-    // Enter on an unapproved resolution must not reach the apply endpoint.
+    // Approve and Enter must be blocked before previewing.
+    expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeDisabled()
+    fireEvent.keyDown(document.body, { key: 'a', code: 'KeyA' })
+    expect(await screen.findByText(/Preview this resolution first/i)).toBeInTheDocument()
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/approve'),
+      expect.anything()
+    )
+
     fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
     expect(globalThis.fetch).not.toHaveBeenCalledWith(
       expect.stringContaining('/apply'),
       expect.anything()
     )
 
+    // Preview with "p", then approve with "a".
+    fireEvent.keyDown(document.body, { key: 'p', code: 'KeyP' })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeEnabled()
+    })
+
     fireEvent.keyDown(document.body, { key: 'a', code: 'KeyA' })
-    await waitFor(() => expect(screen.getByText(/Explicitly Approved/i)).toBeInTheDocument())
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /Explicitly Approved/i })).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Apply Patch/i })).toBeEnabled()
+      expect(screen.getByRole('button', { name: /^Edit$/i })).toBeInTheDocument()
+    })
 
     // First Enter only arms the confirmation; the patch is not written.
     fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
@@ -524,26 +598,302 @@ describe('Suggestions / Resolve Workspace', () => {
     )
   })
 
-  it('ignores approve and apply shortcuts while viewing Conflicts or TreeDiff', async () => {
+  it('redirects /conflicts and /treediff to /resolve keeping ?file= and hides view switcher', async () => {
+    function RedirectToResolve() {
+      const { search } = useLocation()
+      return <Navigate to={`/resolve${search}`} replace />
+    }
+    function LocationProbe() {
+      const location = useLocation()
+      return <div data-testid="loc">{`${location.pathname}${location.search}`}</div>
+    }
+
+    for (const startPath of ['/conflicts?file=src/calc.js', '/treediff?file=src/calc.js']) {
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[startPath]}>
+          <LocationProbe />
+          <Routes>
+            <Route path="/conflicts" element={<RedirectToResolve />} />
+            <Route path="/treediff" element={<RedirectToResolve />} />
+            <Route path="/resolve" element={<Resolve />} />
+          </Routes>
+        </MemoryRouter>
+      )
+
+      await waitFor(() => {
+        expect(screen.getByTestId('loc').textContent).toBe('/resolve?file=src/calc.js')
+      })
+      expect(await screen.findByRole('button', { name: /Explicitly Approve/i })).toBeInTheDocument()
+      expect(screen.queryByRole('tab', { name: 'Conflicts' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('tab', { name: 'TreeDiff' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('tab', { name: 'Workspace' })).not.toBeInTheDocument()
+      unmount()
+    }
+  })
+
+  it('derives real function and variable names instead of synthetic region_N labels', () => {
+    const sampleAnalysis = [
+      {
+        file: 'conflicts/sample2.py',
+        repository: 'repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 61,
+            endLine: 110,
+            ours: 'def apply_promotional_discounts(self, order):\n    return 0',
+            theirs: 'def apply_promotional_discounts(self, order):\n    return 1',
+          },
+          {
+            index: 2,
+            startLine: 220,
+            endLine: 310,
+            ours: '        discount_amount = self._apply_voucher_pipeline(order)',
+            theirs: '        discount_amount = self._apply_remote_coupons(order)',
+          },
+          {
+            index: 3,
+            startLine: 346,
+            endLine: 364,
+            ours: 'def dispatch_metrics_to_datadog(self, payload):\n    pass',
+            theirs: 'def dispatch_metrics_to_opentelemetry(self, payload):\n    pass',
+          },
+          {
+            index: 6,
+            startLine: 481,
+            endLine: 493,
+            ours: 'GLOBAL_MAX_BATCH_SIZE = 500\nDEFAULT_TIMEOUT_MS = 2500\nENABLE_STRICT_VAL = True',
+            theirs: 'GLOBAL_MAX_BATCH_SIZE = 1000\nDEFAULT_TIMEOUT_MS = 5000\nENABLE_STRICT_VAL = False',
+          },
+        ],
+        ourAst: {
+          functions: [
+            {
+              kind: 'Method',
+              name: 'process_order_lifecycle',
+              line: 200,
+              endLine: 325,
+              content:
+                'def process_order_lifecycle(self, order):\n        discount_amount = self._apply_voucher_pipeline(order)',
+            },
+          ],
+        },
+        smartDiff: { collisions: [] },
+      },
+      {
+        file: 'conflicts/sampleConflict.js',
+        repository: 'repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 4,
+            endLine: 36,
+            ours: 'function calculateCacheTTL() {}\nfunction authenticateUser(u) {}',
+            theirs: 'function calculateCacheTTL() {}\nfunction authenticateUser(u) {}',
+          },
+        ],
+        smartDiff: {
+          collisions: [{ kind: 'Function', name: 'authenticateUser', line: 15 }],
+        },
+      },
+    ]
+
+    const makeRegionItem = (file, regionId, line) => ({
+      file,
+      regionId: String(regionId),
+      collision: { kind: 'Region', name: `region_${regionId}`, line },
+    })
+
+    expect(getConflictDisplayName(makeRegionItem('conflicts/sample2.py', 0, 61), sampleAnalysis)).toBe(
+      'apply_promotional_discounts'
+    )
+    expect(getConflictDisplayName(makeRegionItem('conflicts/sample2.py', 2, 220), sampleAnalysis)).toBe(
+      'process_order_lifecycle'
+    )
+    expect(getConflictDisplayName(makeRegionItem('conflicts/sample2.py', 3, 346), sampleAnalysis)).toBe(
+      'dispatch_metrics_to_datadog / dispatch_metrics_to_opentelemetry'
+    )
+    expect(getConflictDisplayName(makeRegionItem('conflicts/sample2.py', 6, 481), sampleAnalysis)).toBe(
+      'GLOBAL_MAX_BATCH_SIZE (+2)'
+    )
+    expect(getConflictDisplayName(makeRegionItem('conflicts/sampleConflict.js', 0, 4), sampleAnalysis)).toBe(
+      'authenticateUser'
+    )
+  })
+
+  it('keeps conflict regions missing from /api/suggestions visible as No suggestion with Retry', async () => {
+    const analysisWithTwoRegions = [
+      {
+        file: 'conflicts/sample2.py',
+        repository: 'my-repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 61,
+            endLine: 80,
+            base: '',
+            ours: 'def apply_promotional_discounts(self):\n    return 1',
+            theirs: 'def apply_promotional_discounts(self):\n    return 2',
+          },
+          {
+            index: 3,
+            startLine: 346,
+            endLine: 364,
+            base: '',
+            ours: 'def dispatch_metrics_to_datadog(self):\n    return True',
+            theirs: 'def dispatch_metrics_to_opentelemetry(self):\n    return False',
+          },
+        ],
+        smartDiff: { collisions: [] },
+      },
+    ]
+    const onlyRegion0Suggested = [
+      {
+        id: 'sug-r0',
+        file: 'conflicts/sample2.py',
+        regionId: '0',
+        repository: 'my-repo',
+        collisionKey: 'conflicts/sample2.py||Region|region_0|61-80',
+        collision: { kind: 'Region', name: 'region_0', line: 61 },
+        resolutionId: 'res-1',
+        status: 'proposed',
+        resolution: {
+          explanation: 'Merged discounts',
+          suggested_code: 'def apply_promotional_discounts(self):\n    return 3',
+        },
+      },
+    ]
+
+    const merged = mergeConflictsWithSuggestions(onlyRegion0Suggested, analysisWithTwoRegions)
+    expect(merged).toHaveLength(2)
+    expect(merged[1].status).toBe('no_suggestion')
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: onlyRegion0Suggested, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [mockResolution] }) })
+      }
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: analysisWithTwoRegions }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
     render(
       <MemoryRouter>
-        <Resolve initialView="conflicts" />
+        <Resolve />
       </MemoryRouter>
     )
-    await screen.findAllByText('src/calc.js')
 
-    fireEvent.keyDown(document.body, { key: 'a', code: 'KeyA' })
-    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
-    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
+    expect(await screen.findByText('0 of 2 applied')).toBeInTheDocument()
+    const missingTab = screen.getByRole('tab', {
+      name: /dispatch_metrics_to_datadog \/ dispatch_metrics_to_opentelemetry/i,
+    })
+    expect(missingTab).toHaveTextContent('No suggestion')
 
-    expect(globalThis.fetch).not.toHaveBeenCalledWith(
-      expect.stringContaining('/approve'),
-      expect.anything()
-    )
-    expect(globalThis.fetch).not.toHaveBeenCalledWith(
-      expect.stringContaining('/apply'),
-      expect.anything()
-    )
+    fireEvent.click(missingTab)
+    expect(await screen.findByText(/No suggestion available:/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Explicitly Approve/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Apply Patch/i })).not.toBeInTheDocument()
+  })
+
+  it('computes changed lines between Ours and Theirs when Base is empty, and against Base when present', () => {
+    const noBase = computeChangedLines('a\nb\nc', 'a\nx\nc', '')
+    expect(Array.from(noBase.oursChanged)).toEqual([1])
+    expect(Array.from(noBase.theirsChanged)).toEqual([1])
+
+    const withBase = computeChangedLines('a\nb\nc', 'a\nb\nd', 'a\nold\nc')
+    expect(Array.from(withBase.oursChanged)).toEqual([1])
+    expect(Array.from(withBase.theirsChanged)).toEqual([1, 2])
+  })
+
+  it('syncs scroll position between Ours and Theirs and highlights changed lines', async () => {
+    const diffAnalysis = [
+      {
+        file: 'src/calc.js',
+        repository: 'my-repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 10,
+            endLine: 14,
+            base: '',
+            ours: 'const a = 1;\nconst b = 2;\nconst c = 3;',
+            theirs: 'const a = 1;\nconst b = 99;\nconst c = 3;',
+          },
+        ],
+        smartDiff: {
+          collisions: [
+            {
+              kind: 'Function',
+              name: 'calculate',
+              line: 42,
+              base_content: '',
+              our_content: 'const a = 1;\nconst b = 2;\nconst c = 3;',
+              their_content: 'const a = 1;\nconst b = 99;\nconst c = 3;',
+            },
+          ],
+        },
+      },
+    ]
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: mockSuggestions, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [mockResolution] }) })
+      }
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: diffAnalysis }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    const originalRaf = window.requestAnimationFrame
+    window.requestAnimationFrame = (cb) => {
+      cb(0)
+      return 0
+    }
+
+    try {
+      const { container } = render(
+        <MemoryRouter>
+          <Resolve />
+        </MemoryRouter>
+      )
+
+      const oursPane = await screen.findByTestId('ours-scroll-pane')
+      const theirsPane = screen.getByTestId('theirs-scroll-pane')
+
+      expect(container.querySelectorAll('.resolve-code-row-changed-ours')).toHaveLength(1)
+      expect(container.querySelectorAll('.resolve-code-row-changed-theirs')).toHaveLength(1)
+
+      oursPane.scrollTop = 120
+      oursPane.scrollLeft = 24
+      fireEvent.scroll(oursPane)
+      expect(theirsPane.scrollTop).toBe(120)
+      expect(theirsPane.scrollLeft).toBe(24)
+
+      theirsPane.scrollTop = 64
+      theirsPane.scrollLeft = 8
+      fireEvent.scroll(theirsPane)
+      expect(oursPane.scrollTop).toBe(64)
+      expect(oursPane.scrollLeft).toBe(8)
+    } finally {
+      window.requestAnimationFrame = originalRaf
+    }
   })
 
   it('shows empty filter state and Clear filters instead of falling back to first item', async () => {
@@ -590,7 +940,10 @@ describe('Suggestions / Resolve Workspace', () => {
       if (urlStr.includes('/api/resolutions') && !urlStr.includes('/preview')) {
         return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [baseRes] }) })
       }
-      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
 
     const { container } = render(
@@ -618,4 +971,39 @@ describe('Suggestions / Resolve Workspace', () => {
     expect(formatDuration(25_000_000)).toBe('25 ms')
     expect(formatDuration(2_500_000_000)).toBe('2.50 s')
   })
+
+  it('toggles keyboard shortcuts popover behind ? button and hides run ID', async () => {
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: mockSuggestions,
+            meta: { total: 1, failed: 0, runId: 'run-secret-123' },
+          }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    await screen.findAllByText('src/calc.js')
+    expect(screen.queryByText(/run-secret-123/i)).not.toBeInTheDocument()
+
+    const helpBtn = screen.getByRole('button', { name: 'Keyboard shortcuts' })
+    expect(helpBtn).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(helpBtn)
+    expect(helpBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Keyboard shortcuts' })).not.toBeInTheDocument()
+  })
+
 })

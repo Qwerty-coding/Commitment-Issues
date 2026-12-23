@@ -8,6 +8,7 @@ function ResolveInspector({
   activeTab,
   onTabChange,
   item,
+  displayName,
   selectedFile,
   reloadKey,
 }) {
@@ -63,7 +64,7 @@ function ResolveInspector({
 
   const graphLoading = open && activeTab === 'impact' && graphState.key !== reloadKey
   const contextLoading = open && activeTab === 'context' && contextState.key !== contextKey
-  const impact = extractGraphNeighbors(graphState.data, item)
+  const impact = extractGraphNeighbors(graphState.data, item, displayName)
   const ctx = contextState.data
   const readme = (ctx?.repositoryReadme || '').trim()
 

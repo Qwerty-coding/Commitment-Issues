@@ -1,26 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { API_BASE, fetchJson, isAbort } from '../lib/api'
 import { languageForFile } from '../lib/highlightLang'
 import ResolveCodePane from '../components/ResolveCodePane'
 import ResolveInspector from '../components/ResolveInspector'
-import Conflicts from './conflicts'
-import Treediff from './treediff'
 import {
   PROVIDER_ERROR_CODES,
+  computeChangedLines,
   formatDuration,
+  getConflictDisplayName,
   getItemKey,
   getRegionSides,
   isCodeEditedFromVerified,
   isItemApplied,
   matchesStatusFilter,
+  mergeConflictsWithSuggestions,
   statusLabel,
   validationLabel,
 } from './resolveHelpers'
 import './resolve.css'
 
 function Resolve({
-  initialView = 'workspace',
   initialInspectorOpen = true,
   initialInspectorTab = 'explanation',
 } = {}) {
@@ -32,17 +32,13 @@ function Resolve({
   const [resolutionsMap, setResolutionsMap] = useState({})
   const [analysisList, setAnalysisList] = useState([])
   const [meta, setMeta] = useState(null)
+  const [error, setError] = useState(null)
+  const [globalError, setGlobalError] = useState(null)
   const [loadedKey, setLoadedKey] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
   const fetchKey = `${fileFilter}|${reloadKey}`
 
-  const routeSig = `${location.pathname}|${initialView}|${initialInspectorOpen}|${initialInspectorTab}`
-  const [viewOverride, setViewOverride] = useState({ sig: routeSig, value: initialView })
-  const activeView = viewOverride.sig === routeSig ? viewOverride.value : initialView
-  const setActiveView = useCallback((value) => {
-    setViewOverride({ sig: routeSig, value })
-  }, [routeSig])
-
+  const routeSig = `${location.pathname}|${initialInspectorOpen}|${initialInspectorTab}`
   const [inspectorOverride, setInspectorOverride] = useState({
     sig: routeSig,
     open: initialInspectorOpen,
@@ -68,6 +64,14 @@ function Resolve({
 
   const [baseExpanded, setBaseExpanded] = useState(false)
   const [wrapCode, setWrapCode] = useState(true)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [evidenceRatio, setEvidenceRatio] = useState(0.48)
+
+  const shortcutsRef = useRef(null)
+  const splitContainerRef = useRef(null)
+  const oursScrollRef = useRef(null)
+  const theirsScrollRef = useRef(null)
+  const syncingScrollRef = useRef(false)
 
   const [searchQuery, setSearchQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
@@ -79,8 +83,70 @@ function Resolve({
   //              validationDetails, validationOpen } }
   const [actionState, setActionState] = useState({})
 
-  const [error, setError] = useState(null)
-  const [globalError, setGlobalError] = useState(null)
+  // Lock page scrolling while Resolve is active so only inner panels scroll.
+  useEffect(() => {
+    document.documentElement.classList.add('resolve-active')
+    document.body.classList.add('resolve-active')
+    return () => {
+      document.documentElement.classList.remove('resolve-active')
+      document.body.classList.remove('resolve-active')
+    }
+  }, [])
+
+  // Close shortcuts popover when clicking outside.
+  useEffect(() => {
+    if (!shortcutsOpen) return
+    const onPointerDown = (event) => {
+      if (shortcutsRef.current && !shortcutsRef.current.contains(event.target)) {
+        setShortcutsOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [shortcutsOpen])
+
+  const startSplitResize = useCallback((event) => {
+    event.preventDefault()
+    const container = splitContainerRef.current
+    if (!container) return
+    const rect = container.getBoundingClientRect()
+    if (rect.height <= 0) return
+
+    const onMove = (moveEvent) => {
+      const relative = (moveEvent.clientY - rect.top) / rect.height
+      const clamped = Math.min(0.68, Math.max(0.24, relative))
+      setEvidenceRatio(clamped)
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }, [])
+
+  const onSplitterKeyDown = useCallback((event) => {
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      setEvidenceRatio((prev) => Math.max(0.24, +(prev - 0.05).toFixed(2)))
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      setEvidenceRatio((prev) => Math.min(0.68, +(prev + 0.05).toFixed(2)))
+    }
+  }, [])
+
+  const handlePaneScroll = useCallback((source) => {
+    if (syncingScrollRef.current) return
+    const from = source === 'ours' ? oursScrollRef.current : theirsScrollRef.current
+    const to = source === 'ours' ? theirsScrollRef.current : oursScrollRef.current
+    if (!from || !to) return
+    syncingScrollRef.current = true
+    to.scrollTop = from.scrollTop
+    to.scrollLeft = from.scrollLeft
+    requestAnimationFrame(() => {
+      syncingScrollRef.current = false
+    })
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -118,15 +184,17 @@ function Resolve({
           nextAnalysisList = Array.isArray(raw) ? raw : [raw]
         }
 
+        const merged = mergeConflictsWithSuggestions(items, nextAnalysisList, fileFilter)
+
         setSuggestions(items)
         setResolutionsMap(nextResMap)
         setAnalysisList(nextAnalysisList)
         setMeta(payload.meta || null)
         setError(null)
-        if (items.length > 0) {
+        if (merged.length > 0) {
           setSelectedKey((prev) => {
-            if (prev && items.some((it, i) => getItemKey(it, i) === prev)) return prev
-            return getItemKey(items[0], 0)
+            if (prev && merged.some((it, i) => getItemKey(it, i) === prev)) return prev
+            return getItemKey(merged[0], 0)
           })
         } else {
           setSelectedKey('')
@@ -407,20 +475,35 @@ function Resolve({
     }
   }
 
+  // Merge all conflict regions from /api/analysis with /api/suggestions so no
+  // conflict is ever hidden due to deduping, failure, or missing suggestion.
+  const allConflicts = useMemo(
+    () => mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter),
+    [suggestions, analysisList, fileFilter],
+  )
+
+  const displayItems = useMemo(
+    () =>
+      allConflicts.map((item, index) => ({
+        item,
+        key: getItemKey(item, index),
+        displayName: getConflictDisplayName(item, analysisList),
+      })),
+    [allConflicts, analysisList],
+  )
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    return suggestions
-      .map((item, index) => ({ item, key: getItemKey(item, index) }))
-      .filter(({ item }) => {
-        const res = item.resolutionId ? resolutionsMap[item.resolutionId] : null
-        const currentStatus = res?.status || item.status || 'proposed'
-        if (!matchesStatusFilter(statusFilter, currentStatus, item.status)) return false
-        if (!q) return true
-        const name = (item.collision?.name || '').toLowerCase()
-        const file = (item.file || '').toLowerCase()
-        return name.includes(q) || file.includes(q)
-      })
-  }, [suggestions, resolutionsMap, searchQuery, statusFilter])
+    return displayItems.filter(({ item, displayName }) => {
+      const res = item.resolutionId ? resolutionsMap[item.resolutionId] : null
+      const currentStatus = res?.status || item.status || 'proposed'
+      if (!matchesStatusFilter(statusFilter, currentStatus, item.status)) return false
+      if (!q) return true
+      const rawName = (item.collision?.name || '').toLowerCase()
+      const file = (item.file || '').toLowerCase()
+      return displayName.toLowerCase().includes(q) || rawName.includes(q) || file.includes(q)
+    })
+  }, [displayItems, resolutionsMap, searchQuery, statusFilter])
 
   const groupedByFile = useMemo(() => {
     const map = new Map()
@@ -438,17 +521,17 @@ function Resolve({
     null
 
   const selectedItem = activeEntry?.item || null
+  const selectedDisplayName = activeEntry?.displayName || ''
   const selectedResId = selectedItem?.resolutionId || ''
   const selectedResolution = selectedResId ? resolutionsMap[selectedResId] || null : null
   const selectedActions = selectedResId ? actionState[selectedResId] || {} : {}
 
-  // Keep keyboard handler fresh without re-attaching listener on every render.
+  // Keep keyboard handler fresh synchronously before user events fire.
   const keyStateRef = useRef(null)
   const confirmApplyTimer = useRef(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     keyStateRef.current = {
-      activeView,
       filteredItems,
       activeKey: activeEntry?.key || '',
       selectedItem,
@@ -483,6 +566,10 @@ function Resolve({
       const st = keyStateRef.current
       if (!st) return
 
+      if (event.key === 'Escape') {
+        setShortcutsOpen(false)
+        return
+      }
       if (event.key === ']') {
         event.preventDefault()
         st.setInspectorOpen((prev) => !prev)
@@ -503,13 +590,12 @@ function Resolve({
         return
       }
 
-      if (st.activeView !== 'workspace') return
-
       if (event.key === 'w') {
         event.preventDefault()
         setWrapCode((prev) => !prev)
         return
       }
+
       if (event.key === 'b') {
         event.preventDefault()
         setBaseExpanded((prev) => !prev)
@@ -518,7 +604,7 @@ function Resolve({
 
       const item = st.selectedItem
       const resId = st.selectedResId
-      if (!item || !resId || item.status === 'failed') return
+      if (!item || !resId || item.status === 'failed' || item.status === 'no_suggestion') return
 
       const resolution = st.selectedResolution
       const actions = st.selectedActions
@@ -530,19 +616,30 @@ function Resolve({
       const originalSuggested = item.resolution?.suggested_code ?? ''
       const baseline = resolution?.replacement !== undefined ? resolution.replacement : originalSuggested
       const hasUnsavedDraft = actions.draft !== undefined && actions.draft !== baseline
+      const diffText = resolution?.previewDiff || resolution?.preview_diff || ''
+      const hasPreviewedCurrent =
+        !hasUnsavedDraft &&
+        !actions.editedAfterApproval &&
+        (currentStatus === 'previewed' || Boolean(diffText))
       const isApprovedEffective =
         resolution?.approvalStatus === 'approved' && !actions.editedAfterApproval && !hasUnsavedDraft
 
       switch (event.key) {
         case 'a':
-          if (actions.inFlight || isApplied || isReverted || isStale || isManualReview || hasUnsavedDraft || isApprovedEffective) return
+          if (actions.inFlight || isApplied || isReverted || isStale || isManualReview || isApprovedEffective) return
           event.preventDefault()
+          if (!hasPreviewedCurrent) {
+            st.setItemAction(resId, {
+              error: 'Preview this resolution first (press "p").',
+            })
+            return
+          }
           st.handleApprove(item, resId)
           break
         case 'p':
           if (actions.inFlight || isApplied || isReverted || isStale || isManualReview) return
           event.preventDefault()
-          if (!hasUnsavedDraft && resolution?.previewDiff && actions.diffOpen) {
+          if (!hasUnsavedDraft && diffText && actions.diffOpen) {
             st.setItemAction(resId, { diffOpen: false })
           } else {
             st.handlePreview(item, resId, hasUnsavedDraft ? actions.draft : undefined)
@@ -555,7 +652,9 @@ function Resolve({
             st.setItemAction(resId, {
               error: hasUnsavedDraft || actions.editedAfterApproval
                 ? 'Preview and approve your edited code first.'
-                : 'Approve this resolution first (press "a").',
+                : !hasPreviewedCurrent
+                  ? 'Preview this resolution first (press "p").'
+                  : 'Approve this resolution first (press "a").',
             })
             break
           }
@@ -583,11 +682,17 @@ function Resolve({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  const sides = getRegionSides(selectedItem, selectedResolution, analysisList)
+  const changedLines = useMemo(
+    () => computeChangedLines(sides.ours, sides.theirs, sides.base),
+    [sides.ours, sides.theirs, sides.base],
+  )
+
   const hasPartialFailure = Boolean(meta && meta.failed > 0)
   const canRetry = Boolean(meta && (meta.retryable || hasPartialFailure))
   const providerUnavailable = Boolean(error && PROVIDER_ERROR_CODES.has(error.code))
 
-  const appliedCount = suggestions.filter((it) => {
+  const appliedCount = allConflicts.filter((it) => {
     const r = it.resolutionId ? resolutionsMap[it.resolutionId] : null
     return isItemApplied(r?.status || it.status)
   }).length
@@ -657,7 +762,7 @@ function Resolve({
     )
   }
 
-  if (suggestions.length === 0) {
+  if (allConflicts.length === 0) {
     return (
       <div className="resolve-state-page">
         <div className="resolve-state-box">
@@ -680,6 +785,7 @@ function Resolve({
   const isStale = currentStatus === 'stale'
   const isManualReview = currentStatus === 'manual_review' || selectedItem?.status === 'manual_review'
   const isGenFailed = selectedItem?.status === 'failed'
+  const isNoSuggestion = selectedItem?.status === 'no_suggestion'
   const isValFailed =
     currentStatus === 'validation_failed' ||
     validationStatus === 'failed' ||
@@ -706,17 +812,33 @@ function Resolve({
     selectedResolution?.verification ||
     null
 
+  const diffText = selectedResolution?.previewDiff || selectedResolution?.preview_diff || ''
+  const showDiffPreview = Boolean(selectedActions.diffOpen && diffText)
+  const hasPreviewedCurrent =
+    !hasUnsavedDraft &&
+    !selectedActions.editedAfterApproval &&
+    (currentStatus === 'previewed' || Boolean(diffText))
+
   const isApprovedServer = selectedResolution?.approvalStatus === 'approved'
   const isApprovedEffective =
     isApprovedServer && !selectedActions.editedAfterApproval && !hasUnsavedDraft
   const approvalResetNotice = Boolean(selectedActions.editedAfterApproval)
 
-  const sides = getRegionSides(selectedItem, selectedResolution, analysisList)
   const lang = languageForFile(selectedItem?.file)
-
-  const diffText = selectedResolution?.previewDiff || selectedResolution?.preview_diff || ''
   const undoStack = selectedActions.undoStack || []
-  const canEdit = Boolean(selectedResId) && !isGenFailed && !isApplied && !isReverted && !isStale && !isManualReview
+  const canEdit =
+    Boolean(selectedResId) &&
+    !isGenFailed &&
+    !isNoSuggestion &&
+    !isApplied &&
+    !isReverted &&
+    !isStale &&
+    !isManualReview
+  const editButtonLabel = selectedActions.editing
+    ? 'Done Editing'
+    : isApprovedEffective
+      ? 'Edit'
+      : 'Edit Before Approving'
 
   // Stepper progression state (Preview -> Approve -> Apply -> Validate).
   const stepStates = ['upcoming', 'upcoming', 'upcoming', 'upcoming']
@@ -733,7 +855,7 @@ function Resolve({
     stepStates[0] = 'done'
     stepStates[1] = 'done'
     stepStates[2] = 'active'
-  } else if (currentStatus === 'previewed') {
+  } else if (hasPreviewedCurrent) {
     stepStates[0] = 'done'
     stepStates[1] = 'active'
   } else {
@@ -761,9 +883,8 @@ function Resolve({
       <div className="resolve-status-strip">
         <div className="resolve-status-summary">
           <span>
-            {appliedCount} of {suggestions.length} applied
+            {appliedCount} of {allConflicts.length} applied
           </span>
-          {meta?.runId && <span className="resolve-mono resolve-muted">run {meta.runId}</span>}
           {fileFilter && (
             <span className="resolve-muted">
               Filtered: <code className="resolve-mono">{fileFilter}</code>{' '}
@@ -771,10 +892,32 @@ function Resolve({
             </span>
           )}
         </div>
-        <div className="resolve-status-meta">
-          <span className="resolve-shortcut-hint">
-            <kbd>j</kbd>/<kbd>k</kbd> select · <kbd>p</kbd> preview · <kbd>a</kbd> approve · <kbd>Enter</kbd> apply · <kbd>b</kbd> base · <kbd>w</kbd> wrap · <kbd>]</kbd> inspector
-          </span>
+        <div className="resolve-status-meta" ref={shortcutsRef}>
+          <button
+            type="button"
+            className={`resolve-btn resolve-btn-sm resolve-help-btn${shortcutsOpen ? ' active' : ''}`}
+            aria-label="Keyboard shortcuts"
+            aria-expanded={shortcutsOpen}
+            title="Keyboard shortcuts"
+            onClick={() => setShortcutsOpen((prev) => !prev)}
+          >
+            ?
+          </button>
+          {shortcutsOpen && (
+            <div className="resolve-shortcuts-popover" role="dialog" aria-label="Keyboard shortcuts">
+              <div className="resolve-shortcuts-title">Keyboard shortcuts</div>
+              <dl className="resolve-shortcuts-list">
+                <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Next / previous conflict</dd></div>
+                <div><dt><kbd>p</kbd></dt><dd>Toggle diff preview</dd></div>
+                <div><dt><kbd>a</kbd></dt><dd>Approve proposal</dd></div>
+                <div><dt><kbd>Enter</kbd> ×2</dt><dd>Apply approved patch</dd></div>
+                <div><dt><kbd>b</kbd></dt><dd>Toggle Base</dd></div>
+                <div><dt><kbd>w</kbd></dt><dd>Toggle line wrap</dd></div>
+                <div><dt><kbd>]</kbd></dt><dd>Toggle Inspector</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Close this popover</dd></div>
+              </dl>
+            </div>
+          )}
         </div>
       </div>
 
@@ -842,7 +985,7 @@ function Resolve({
                     <span className="resolve-file-path" title={file}>{file}</span>
                     <span className="resolve-muted">{entries.length}</span>
                   </div>
-                  {entries.map(({ item, key }) => {
+                  {entries.map(({ item, key, displayName }) => {
                     const res = item.resolutionId ? resolutionsMap[item.resolutionId] : null
                     const st = res?.status || item.status || 'proposed'
                     const isSelected = activeEntry?.key === key
@@ -856,12 +999,11 @@ function Resolve({
                         onClick={() => setSelectedKey(key)}
                       >
                         <span className="resolve-item-main">
-                          <span className="resolve-item-name">
-                            {item.collision?.name || item.collisionKey || 'Conflict'}
+                          <span className="resolve-item-name" title={displayName}>
+                            {displayName}
                           </span>
                           <span className="resolve-item-meta">
-                            {item.collision?.line ? `L${item.collision.line}` : ''}
-                            {item.regionId ? ` · R${item.regionId}` : ''}
+                            {item.collision?.line ? `Line ${item.collision.line}` : 'Line unknown'}
                           </span>
                         </span>
                         <span className={`resolve-status-tag resolve-status-${st}`}>
@@ -885,66 +1027,37 @@ function Resolve({
           </div>
         </aside>
 
-        {/* Center: Workspace / Conflicts / TreeDiff */}
+        {/* Center: Workspace */}
         <section className="resolve-center" aria-label="Conflict workspace">
           <div className="resolve-workspace-header">
             <div className="resolve-breadcrumb">
-              <span className="resolve-mono">{selectedItem?.file}</span>
-              <span className="resolve-muted">›</span>
-              <span className="resolve-mono resolve-strong">
-                {selectedItem?.collision?.kind ? `${selectedItem.collision.kind} ` : ''}
-                {selectedItem?.collision?.name}
-                {selectedItem?.collision?.line ? ` · Line ${selectedItem.collision.line}` : ''}
-              </span>
-              {selectedItem?.regionId && (
-                <span className="resolve-muted resolve-mono">Region #{selectedItem.regionId}</span>
-              )}
-              {selectedItem?.revision && (
-                <span className="resolve-muted resolve-mono">Rev {selectedItem.revision}</span>
+              {selectedItem && (
+                <>
+                  <span className="resolve-mono">{selectedItem.file}</span>
+                  <span className="resolve-muted">›</span>
+                  <span className="resolve-mono resolve-strong">
+                    {selectedDisplayName}
+                    {selectedItem.collision?.line ? ` · Line ${selectedItem.collision.line}` : ''}
+                  </span>
+                  {selectedItem.regionId !== undefined && selectedItem.regionId !== '' && (
+                    <span className="resolve-muted resolve-mono">Region #{selectedItem.regionId}</span>
+                  )}
+                  {selectedItem.revision && (
+                    <span className="resolve-muted resolve-mono">Rev {selectedItem.revision}</span>
+                  )}
+                </>
               )}
             </div>
 
             <div className="resolve-header-controls">
-              <div className="resolve-segmented" role="tablist" aria-label="Resolve view">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeView === 'workspace'}
-                  className={activeView === 'workspace' ? 'active' : ''}
-                  onClick={() => setActiveView('workspace')}
-                >
-                  Workspace
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeView === 'conflicts'}
-                  className={activeView === 'conflicts' ? 'active' : ''}
-                  onClick={() => setActiveView('conflicts')}
-                >
-                  Conflicts
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeView === 'treediff'}
-                  className={activeView === 'treediff' ? 'active' : ''}
-                  onClick={() => setActiveView('treediff')}
-                >
-                  TreeDiff
-                </button>
-              </div>
-
-              {activeView === 'workspace' && (
-                <button
-                  type="button"
-                  className={`resolve-btn resolve-btn-sm${wrapCode ? ' active' : ''}`}
-                  onClick={() => setWrapCode((prev) => !prev)}
-                  title="Toggle line wrapping (w)"
-                >
-                  Wrap: {wrapCode ? 'ON' : 'OFF'}
-                </button>
-              )}
+              <button
+                type="button"
+                className={`resolve-btn resolve-btn-sm${wrapCode ? ' active' : ''}`}
+                onClick={() => setWrapCode((prev) => !prev)}
+                title="Toggle line wrapping (w)"
+              >
+                Wrap: {wrapCode ? 'ON' : 'OFF'}
+              </button>
 
               <button
                 type="button"
@@ -957,16 +1070,8 @@ function Resolve({
             </div>
           </div>
 
-          <div className="resolve-workspace-body">
-            {activeView === 'conflicts' && (
-              <Conflicts embedded selectedFileProp={selectedItem?.file || fileFilter} />
-            )}
-
-            {activeView === 'treediff' && (
-              <Treediff embedded fileProp={selectedItem?.file || fileFilter} />
-            )}
-
-            {activeView === 'workspace' && !selectedItem && (
+          <div className="resolve-workspace-body workspace-view">
+            {!selectedItem && (
               <div className="resolve-state-box">
                 <h2>No conflict matches the current filter.</h2>
                 <p>Adjust your search or status filter to view a conflict.</p>
@@ -983,9 +1088,21 @@ function Resolve({
               </div>
             )}
 
-            {activeView === 'workspace' && selectedItem && (
+            {selectedItem && (
               <>
                 {/* Problem / state banners */}
+                {isNoSuggestion && (
+                  <div className="resolve-banner resolve-banner-warning" role="status">
+                    <div>
+                      <strong>No suggestion available:</strong> This conflict region was not returned by the
+                      suggestions endpoint (it may still be generating or was skipped by deduplication).
+                    </div>
+                    <button type="button" className="resolve-btn resolve-btn-sm" onClick={retry}>
+                      Retry
+                    </button>
+                  </div>
+                )}
+
                 {isGenFailed && (
                   <div className="resolve-banner resolve-banner-error" role="alert">
                     <div>
@@ -1049,8 +1166,14 @@ function Resolve({
                   </div>
                 )}
 
+                {approvalResetNotice && !isApplied && (
+                  <div className="resolve-banner resolve-banner-warning" role="status">
+                    Result changed after approval — reset to Preview. Preview and approve again before applying.
+                  </div>
+                )}
+
                 {/* Collapsible Base */}
-                <div className="resolve-panel">
+                <div className="resolve-panel resolve-base-panel">
                   <button
                     type="button"
                     className="resolve-base-toggle"
@@ -1061,7 +1184,7 @@ function Resolve({
                     <span className="resolve-muted resolve-mono">{baseExpanded ? 'Hide [b]' : 'Show [b]'}</span>
                   </button>
                   {baseExpanded && (
-                    <div className="resolve-panel-code">
+                    <div className="resolve-base-code">
                       <ResolveCodePane
                         code={sides.base}
                         language={lang}
@@ -1072,261 +1195,310 @@ function Resolve({
                   )}
                 </div>
 
-                {/* Ours and Theirs side by side */}
-                <div className="resolve-sbs-grid">
-                  <div className="resolve-panel resolve-panel-ours">
-                    <div className="resolve-panel-header">
-                      <span>Ours</span>
-                    </div>
-                    <div className="resolve-panel-code">
-                      <ResolveCodePane
-                        code={sides.ours}
-                        language={lang}
-                        wrap={wrapCode}
-                        emptyText="No ours content recorded."
-                      />
-                    </div>
-                  </div>
-
-                  <div className="resolve-panel resolve-panel-theirs">
-                    <div className="resolve-panel-header">
-                      <span>Theirs</span>
-                    </div>
-                    <div className="resolve-panel-code">
-                      <ResolveCodePane
-                        code={sides.theirs}
-                        language={lang}
-                        wrap={wrapCode}
-                        emptyText="No theirs content recorded."
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Verification & provider line */}
-                <div className="resolve-meta-line">
-                  <div className="resolve-meta-group">
-                    <span className="resolve-muted">Provider:</span>
-                    <span className="resolve-mono">{providerText || '—'}</span>
-                  </div>
-                  <div className="resolve-meta-group">
-                    {verification && !codeEdited ? (
-                      <span
-                        className={`resolve-verify-status${
-                          verification.status === 'needs_review' ? ' warning' : ' ok'
-                        }`}
-                      >
-                        Check score: {verification.score}/100
-                        {verification.status === 'needs_review' ? ' (needs review)' : ''}
-                      </span>
-                    ) : (
-                      <span className="resolve-verify-status unverified">
-                        Not verified
-                      </span>
-                    )}
-                    <span className={`resolve-status-tag resolve-status-${currentStatus}`}>
-                      {statusLabel(currentStatus)}
-                    </span>
-                    {isApplied && (
-                      <span className={`resolve-status-tag resolve-val-${validationStatus}`}>
-                        Validation: {validationLabel(validationStatus)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Verification findings (only shown when verification matches current code) */}
-                {verification && !codeEdited && verification.findings?.length > 0 && (
-                  <div className="resolve-findings-box">
-                    <strong>Deterministic Verification Findings (-{100 - verification.score} pts):</strong>
-                    <ul>
-                      {verification.findings.map((f, fIdx) => (
-                        <li key={`${f.check}-${fIdx}`}>
-                          <span className="resolve-finding-check">{f.check}</span> (-{f.weight} pts): {f.details}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {approvalResetNotice && !isApplied && (
-                  <div className="resolve-banner resolve-banner-warning" role="status">
-                    Result changed after approval — reset to Preview. Preview and approve again before applying.
-                  </div>
-                )}
-
-                {/* Result (CSS min-height: 220px, no JS height measurement) */}
-                {!isGenFailed && (
-                  <div className="resolve-panel resolve-result-panel ai-suggestion-block">
-                    <div className="resolve-panel-header resolve-result-header">
-                      <span>Result{selectedActions.editing ? ' (editing)' : ''}</span>
-                      <div className="resolve-result-actions">
-                        <button
-                          type="button"
-                          className="resolve-btn resolve-btn-sm"
-                          disabled={!canEdit || !sides.ours}
-                          onClick={() => applyDraftChange(selectedItem, selectedResId, sides.ours)}
+                {/* Resizable vertical split: Ours/Theirs above, Result (or Diff preview) below */}
+                <div className="resolve-split-container" ref={splitContainerRef}>
+                  <div
+                    className="resolve-split-top"
+                    style={{ flex: isGenFailed || isNoSuggestion ? '1 1 0' : `${evidenceRatio} 1 0` }}
+                  >
+                    <div className="resolve-sbs-grid">
+                      <div className="resolve-panel resolve-panel-ours resolve-fill-panel">
+                        <div className="resolve-panel-header">
+                          <span>Ours</span>
+                        </div>
+                        <div
+                          className="resolve-panel-code"
+                          ref={oursScrollRef}
+                          onScroll={() => handlePaneScroll('ours')}
+                          data-testid="ours-scroll-pane"
                         >
-                          Use ours
-                        </button>
-                        <button
-                          type="button"
-                          className="resolve-btn resolve-btn-sm"
-                          disabled={!canEdit || !sides.theirs}
-                          onClick={() => applyDraftChange(selectedItem, selectedResId, sides.theirs)}
+                          <ResolveCodePane
+                            code={sides.ours}
+                            language={lang}
+                            wrap={wrapCode}
+                            changedLines={changedLines.oursChanged}
+                            tone="ours"
+                            emptyText="No ours content recorded."
+                          />
+                        </div>
+                      </div>
+
+                      <div className="resolve-panel resolve-panel-theirs resolve-fill-panel">
+                        <div className="resolve-panel-header">
+                          <span>Theirs</span>
+                        </div>
+                        <div
+                          className="resolve-panel-code"
+                          ref={theirsScrollRef}
+                          onScroll={() => handlePaneScroll('theirs')}
+                          data-testid="theirs-scroll-pane"
                         >
-                          Use theirs
-                        </button>
-                        {originalSuggested && effectiveCode !== originalSuggested && (
-                          <button
-                            type="button"
-                            className="resolve-btn resolve-btn-sm"
-                            disabled={!canEdit}
-                            onClick={() => applyDraftChange(selectedItem, selectedResId, originalSuggested)}
-                          >
-                            Reset
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="resolve-btn resolve-btn-sm"
-                          disabled={!canEdit || undoStack.length === 0}
-                          onClick={() => {
-                            if (undoStack.length === 0) return
-                            const prev = undoStack[undoStack.length - 1]
-                            setItemAction(selectedResId, {
-                              draft: prev,
-                              undoStack: undoStack.slice(0, -1),
-                              diffOpen: false,
-                              confirmApply: false,
-                            })
-                          }}
-                        >
-                          Undo
-                        </button>
-                        {hasUnsavedDraft && (
-                          <button
-                            type="button"
-                            className="resolve-btn resolve-btn-sm"
-                            disabled={Boolean(inFlight)}
-                            onClick={async () => {
-                              await handlePreview(selectedItem, selectedResId, selectedActions.draft)
-                            }}
-                          >
-                            Preview Edited Patch
-                          </button>
-                        )}
-                        {canEdit && (
-                          <button
-                            type="button"
-                            className="resolve-btn resolve-btn-sm"
-                            onClick={() => {
-                              const opening = !selectedActions.editing
-                              if (opening) {
-                                setItemAction(selectedResId, {
-                                  editing: true,
-                                  draft: selectedActions.draft ?? baselineCode,
-                                })
-                              } else {
-                                setItemAction(selectedResId, {
-                                  editing: false,
-                                })
-                              }
-                            }}
-                          >
-                            {selectedActions.editing ? 'Done Editing' : 'Edit Before Approving'}
-                          </button>
-                        )}
+                          <ResolveCodePane
+                            code={sides.theirs}
+                            language={lang}
+                            wrap={wrapCode}
+                            changedLines={changedLines.theirsChanged}
+                            tone="theirs"
+                            emptyText="No theirs content recorded."
+                          />
+                        </div>
                       </div>
                     </div>
+                  </div>
 
-                    {selectedActions.editing ? (
-                      <textarea
-                        className={`resolution-edit-area resolve-result-textarea ${wrapCode ? 'wrap-on' : 'wrap-off'}`}
-                        spellCheck={false}
-                        aria-label="Editable result code"
-                        value={effectiveCode}
-                        onChange={(e) => applyDraftChange(selectedItem, selectedResId, e.target.value)}
+                  {!isGenFailed && !isNoSuggestion && (
+                    <>
+                      <div
+                        className="resolve-splitter"
+                        role="separator"
+                        aria-orientation="horizontal"
+                        aria-label="Resize Ours/Theirs and Result panes"
+                        aria-valuemin={24}
+                        aria-valuemax={68}
+                        aria-valuenow={Math.round(evidenceRatio * 100)}
+                        tabIndex={0}
+                        onMouseDown={startSplitResize}
+                        onKeyDown={onSplitterKeyDown}
+                        title="Drag to resize Ours/Theirs and Result"
                       />
-                    ) : (
-                      <pre className="resolve-result-pre">
-                        <ResolveCodePane
-                          code={effectiveCode}
-                          language={lang}
-                          wrap={wrapCode}
-                          emptyText="No suggested code available."
-                        />
-                      </pre>
-                    )}
-                  </div>
-                )}
 
-                {/* Read-only unified patch diff */}
-                {selectedActions.diffOpen && diffText && (
-                  <div className="resolve-panel">
-                    <div className="resolve-panel-header">
-                      <span>Unified patch diff</span>
-                      <span className="resolve-muted">Read-only preview</span>
-                    </div>
-                    <div className={`resolve-diff-view ${wrapCode ? 'wrap-on' : 'wrap-off'}`} role="table" aria-label="Patch unified diff">
-                      {diffText.split('\n').map((line, lIdx) => {
-                        let cls = 'resolve-diff-line'
-                        if (line.startsWith('+') && !line.startsWith('+++')) cls += ' add'
-                        else if (line.startsWith('-') && !line.startsWith('---')) cls += ' del'
-                        else if (line.startsWith('@@')) cls += ' hunk'
-                        return (
-                          <div key={lIdx} className={cls} role="row">
-                            <span role="cell">{line || ' '}</span>
+                      <div
+                        className="resolve-split-bottom"
+                        style={{ flex: `${+(1 - evidenceRatio).toFixed(2)} 1 0` }}
+                      >
+                        {/* Verification & provider line */}
+                        <div className="resolve-meta-line">
+                          <div className="resolve-meta-group">
+                            <span className="resolve-muted">Provider:</span>
+                            <span className="resolve-mono">{providerText || '—'}</span>
                           </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
+                          <div className="resolve-meta-group">
+                            {verification && !codeEdited ? (
+                              <span
+                                className={`resolve-verify-status${
+                                  verification.status === 'needs_review' ? ' warning' : ' ok'
+                                }`}
+                              >
+                                Check score: {verification.score}/100
+                                {verification.status === 'needs_review' ? ' (needs review)' : ''}
+                              </span>
+                            ) : (
+                              <span className="resolve-verify-status unverified">
+                                Not verified
+                              </span>
+                            )}
+                            <span className={`resolve-status-tag resolve-status-${currentStatus}`}>
+                              {statusLabel(currentStatus)}
+                            </span>
+                            {isApplied && (
+                              <span className={`resolve-status-tag resolve-val-${validationStatus}`}>
+                                Validation: {validationLabel(validationStatus)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
 
-                {/* Validation details panel (loaded from GET /api/resolutions/{id}/validation) */}
-                {selectedActions.validationOpen && selectedActions.validationDetails && (
-                  <div className="resolve-panel">
-                    <div className="resolve-panel-header">
-                      <span>
-                        Validation: {validationLabel(selectedActions.validationDetails.validationStatus || validationStatus)}
-                      </span>
-                      <span className="resolve-muted resolve-mono">
-                        exit {selectedActions.validationDetails.validationExitCode ?? 0} ·{' '}
-                        {formatDuration(selectedActions.validationDetails.validationDuration)}
-                      </span>
-                    </div>
-                    <div className="resolve-validation-body">
-                      {selectedActions.validationDetails.validationOutput ? (
-                        <pre className="resolve-validation-output">
-                          {selectedActions.validationDetails.validationOutput}
-                        </pre>
-                      ) : (
-                        <p className="resolve-muted">No validation output recorded.</p>
-                      )}
-                      {Array.isArray(selectedActions.validationDetails.data) &&
-                        selectedActions.validationDetails.data.length > 0 && (
-                          <ul className="resolve-audit-list">
-                            {selectedActions.validationDetails.data.map((ev) => (
-                              <li key={ev.sequence || `${ev.type}-${ev.timestamp}`} className="resolve-mono">
-                                <span>{ev.type}</span>
-                                <span className="resolve-muted">
-                                  {ev.previousStatus ? `${ev.previousStatus} → ${ev.newStatus}` : ev.newStatus}
-                                </span>
-                                <span className="resolve-muted">{ev.actor}</span>
-                              </li>
-                            ))}
-                          </ul>
+                        {/* Verification findings (only shown when verification matches current code) */}
+                        {verification && !codeEdited && verification.findings?.length > 0 && !showDiffPreview && !selectedActions.validationOpen && (
+                          <div className="resolve-findings-box">
+                            <strong>Deterministic Verification Findings (-{100 - verification.score} pts):</strong>
+                            <ul>
+                              {verification.findings.map((f, fIdx) => (
+                                <li key={`${f.check}-${fIdx}`}>
+                                  <span className="resolve-finding-check">{f.check}</span> (-{f.weight} pts): {f.details}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
                         )}
-                    </div>
-                  </div>
-                )}
+
+                        {/* Slot: Validation Details OR Preview Diff OR Result */}
+                        {selectedActions.validationOpen && selectedActions.validationDetails ? (
+                          <div className="resolve-panel resolve-slot-panel">
+                            <div className="resolve-panel-header">
+                              <span>
+                                Validation: {validationLabel(selectedActions.validationDetails.validationStatus || validationStatus)}
+                                <span className="resolve-muted resolve-mono" style={{ marginLeft: 8, fontWeight: 400 }}>
+                                  exit {selectedActions.validationDetails.validationExitCode ?? 0} ·{' '}
+                                  {formatDuration(selectedActions.validationDetails.validationDuration)}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className="resolve-btn resolve-btn-sm"
+                                onClick={() => setItemAction(selectedResId, { validationOpen: false })}
+                              >
+                                Back to Result
+                              </button>
+                            </div>
+                            <div className="resolve-validation-body">
+                              {selectedActions.validationDetails.validationOutput ? (
+                                <pre className="resolve-validation-output">
+                                  {selectedActions.validationDetails.validationOutput}
+                                </pre>
+                              ) : (
+                                <p className="resolve-muted">No validation output recorded.</p>
+                              )}
+                              {Array.isArray(selectedActions.validationDetails.data) &&
+                                selectedActions.validationDetails.data.length > 0 && (
+                                  <ul className="resolve-audit-list">
+                                    {selectedActions.validationDetails.data.map((ev) => (
+                                      <li key={ev.sequence || `${ev.type}-${ev.timestamp}`} className="resolve-mono">
+                                        <span>{ev.type}</span>
+                                        <span className="resolve-muted">
+                                          {ev.previousStatus ? `${ev.previousStatus} → ${ev.newStatus}` : ev.newStatus}
+                                        </span>
+                                        <span className="resolve-muted">{ev.actor}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                            </div>
+                          </div>
+                        ) : showDiffPreview ? (
+                          <div className="resolve-panel resolve-slot-panel">
+                            <div className="resolve-panel-header">
+                              <span>
+                                Unified patch diff{' '}
+                                <span className="resolve-muted" style={{ fontWeight: 400 }}>Read-only preview</span>
+                              </span>
+                              <button
+                                type="button"
+                                className="resolve-btn resolve-btn-sm"
+                                onClick={() => setItemAction(selectedResId, { diffOpen: false })}
+                              >
+                                Back to Result
+                              </button>
+                            </div>
+                            <div className={`resolve-diff-view ${wrapCode ? 'wrap-on' : 'wrap-off'}`} role="table" aria-label="Patch unified diff">
+                              {diffText.split('\n').map((line, lIdx) => {
+                                let cls = 'resolve-diff-line'
+                                if (line.startsWith('+') && !line.startsWith('+++')) cls += ' add'
+                                else if (line.startsWith('-') && !line.startsWith('---')) cls += ' del'
+                                else if (line.startsWith('@@')) cls += ' hunk'
+                                return (
+                                  <div key={lIdx} className={cls} role="row">
+                                    <span role="cell">{line || ' '}</span>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="resolve-panel resolve-slot-panel ai-suggestion-block">
+                            <div className="resolve-panel-header resolve-result-header">
+                              <span>Result{selectedActions.editing ? ' (editing)' : ''}</span>
+                              <div className="resolve-result-actions">
+                                <button
+                                  type="button"
+                                  className="resolve-btn resolve-btn-sm"
+                                  disabled={!canEdit || !sides.ours}
+                                  onClick={() => applyDraftChange(selectedItem, selectedResId, sides.ours)}
+                                >
+                                  Use ours
+                                </button>
+                                <button
+                                  type="button"
+                                  className="resolve-btn resolve-btn-sm"
+                                  disabled={!canEdit || !sides.theirs}
+                                  onClick={() => applyDraftChange(selectedItem, selectedResId, sides.theirs)}
+                                >
+                                  Use theirs
+                                </button>
+                                {originalSuggested && effectiveCode !== originalSuggested && (
+                                  <button
+                                    type="button"
+                                    className="resolve-btn resolve-btn-sm"
+                                    disabled={!canEdit}
+                                    onClick={() => applyDraftChange(selectedItem, selectedResId, originalSuggested)}
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="resolve-btn resolve-btn-sm"
+                                  disabled={!canEdit || undoStack.length === 0}
+                                  onClick={() => {
+                                    if (undoStack.length === 0) return
+                                    const prev = undoStack[undoStack.length - 1]
+                                    setItemAction(selectedResId, {
+                                      draft: prev,
+                                      undoStack: undoStack.slice(0, -1),
+                                      diffOpen: false,
+                                      confirmApply: false,
+                                    })
+                                  }}
+                                >
+                                  Undo
+                                </button>
+                                {hasUnsavedDraft && (
+                                  <button
+                                    type="button"
+                                    className="resolve-btn resolve-btn-sm"
+                                    disabled={Boolean(inFlight)}
+                                    onClick={async () => {
+                                      await handlePreview(selectedItem, selectedResId, selectedActions.draft)
+                                    }}
+                                  >
+                                    Preview Edited Patch
+                                  </button>
+                                )}
+                                {canEdit && (
+                                  <button
+                                    type="button"
+                                    className="resolve-btn resolve-btn-sm"
+                                    onClick={() => {
+                                      const opening = !selectedActions.editing
+                                      if (opening) {
+                                        setItemAction(selectedResId, {
+                                          editing: true,
+                                          diffOpen: false,
+                                          draft: selectedActions.draft ?? baselineCode,
+                                        })
+                                      } else {
+                                        setItemAction(selectedResId, {
+                                          editing: false,
+                                        })
+                                      }
+                                    }}
+                                  >
+                                    {editButtonLabel}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {selectedActions.editing ? (
+                              <textarea
+                                className={`resolution-edit-area resolve-result-textarea ${wrapCode ? 'wrap-on' : 'wrap-off'}`}
+                                spellCheck={false}
+                                aria-label="Editable result code"
+                                value={effectiveCode}
+                                onChange={(e) => applyDraftChange(selectedItem, selectedResId, e.target.value)}
+                              />
+                            ) : (
+                              <pre className="resolve-result-pre">
+                                <ResolveCodePane
+                                  code={effectiveCode}
+                                  language={lang}
+                                  wrap={wrapCode}
+                                  emptyText="No suggested code available."
+                                />
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
               </>
             )}
           </div>
 
           {/* Pinned action bar at the bottom of the workspace */}
-          {activeView === 'workspace' && selectedItem && !isGenFailed && selectedResId && (
+          {selectedItem && !isGenFailed && !isNoSuggestion && selectedResId && (
             <footer className="resolve-action-bar" aria-label="Patch actions">
               <div className="resolve-stepper" aria-label="Patch safety workflow">
                 {[
@@ -1372,29 +1544,28 @@ function Resolve({
 
                 {!isApplied && !isReverted && (
                   <>
-                    <button
-                      type="button"
-                      className={`resolve-btn resolve-btn-approve${isApprovedEffective ? ' approved' : ''}`}
-                      disabled={
-                        Boolean(inFlight) ||
-                        isApprovedEffective ||
-                        hasUnsavedDraft ||
-                        isStale ||
-                        isManualReview
-                      }
-                      title={
-                        hasUnsavedDraft
-                          ? 'Preview your edited code before approving'
-                          : undefined
-                      }
-                      onClick={() => handleApprove(selectedItem, selectedResId)}
-                    >
-                      {inFlight === 'approve'
-                        ? 'Approving…'
-                        : isApprovedEffective
-                          ? 'Explicitly Approved'
-                          : 'Explicitly Approve'}
-                    </button>
+                    {!isApprovedEffective && (
+                      <button
+                        type="button"
+                        className="resolve-btn resolve-btn-approve"
+                        disabled={
+                          Boolean(inFlight) ||
+                          !hasPreviewedCurrent ||
+                          isStale ||
+                          isManualReview
+                        }
+                        title={
+                          hasUnsavedDraft
+                            ? 'Preview your edited code before approving'
+                            : !hasPreviewedCurrent
+                              ? 'Preview this resolution before approving'
+                              : undefined
+                        }
+                        onClick={() => handleApprove(selectedItem, selectedResId)}
+                      >
+                        {inFlight === 'approve' ? 'Approving…' : 'Explicitly Approve'}
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1483,6 +1654,7 @@ function Resolve({
           activeTab={inspectorTab}
           onTabChange={setInspectorTab}
           item={selectedItem}
+          displayName={selectedDisplayName}
           selectedFile={selectedItem?.file || fileFilter}
           reloadKey={reloadKey}
         />
