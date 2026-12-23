@@ -371,6 +371,68 @@ describe('Suggestions / Resolve Workspace', () => {
     })
   })
 
+  it('updates sibling revertedResolutionIds on Revert Applied Patch', async () => {
+    const twoSuggestions = [
+      { ...mockSuggestions[0], id: 'sug-1', resolutionId: 'res-1' },
+      {
+        ...mockSuggestions[0],
+        id: 'sug-2',
+        collisionKey: 'helper-Function',
+        collision: { name: 'helper', kind: 'Function', line: 50 },
+        resolutionId: 'res-2',
+      },
+    ]
+    const appliedOne = { id: 'res-1', status: 'applied', approvalStatus: 'approved', validationStatus: 'not_run', postApplyHash: 'h1' }
+    const appliedTwo = { id: 'res-2', status: 'applied', approvalStatus: 'approved', validationStatus: 'not_run', postApplyHash: 'h1' }
+    const revertedOne = { id: 'res-1', status: 'reverted', approvalStatus: 'expired', validationStatus: 'not_run' }
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: twoSuggestions, meta: { total: 2, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions/res-1/revert')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: revertedOne,
+            analysisReanchored: true,
+            revertedResolutionIds: ['res-1', 'res-2'],
+          }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: [appliedOne, appliedTwo] }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /Revert Applied Patch/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm Rollback/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Resolve again/i })).toBeInTheDocument()
+    })
+
+    const helperTab = screen.getByRole('tab', { name: /helper/i })
+    expect(helperTab).toHaveTextContent('Reverted')
+    fireEvent.click(helperTab)
+    expect(await screen.findByRole('button', { name: /Resolve again/i })).toBeInTheDocument()
+    expect(screen.getByText(/Result — Previous proposal, not on disk/i)).toBeInTheDocument()
+  })
+
   it('renders reverted conflict with reset steps, Previous proposal label, and Resolve again flow', async () => {
     const sugWithCode = [
       {

@@ -519,6 +519,10 @@ type RollbackResult struct {
 	// in place after rollback without disturbing other conflicts' approvals
 	// or edits.
 	AnalysisReanchored bool
+	// RevertedResolutionIDs lists every resolution marked reverted by this
+	// rollback (the requested resolution plus any siblings applied by the
+	// same combined region write).
+	RevertedResolutionIDs []string
 }
 
 // Rollback restores the exact pre-apply file content for an applied resolution.
@@ -667,6 +671,11 @@ func RollbackWithDetails(
 	// other conflicts in the same file keep their approvals and edits intact.
 	reanchored, restoredRegionID, restoredHash := reanchorAfterRollback(run, absRepo, req.File, preApplyContent, res)
 
+	// Capture the pre-update region/hash values to locate sibling resolutions
+	// that were applied by the exact same combined region write.
+	origRegionID := res.RegionID
+	origPreHash := res.OriginalContentHash
+
 	// Update resolution and expire its prior approval so a reverted record can
 	// never be re-applied without going through a fresh proposal, preview, and
 	// approval.
@@ -694,9 +703,58 @@ func RollbackWithDetails(
 		NewStatus:      resolutions.StatusReverted,
 	})
 
+	revertedIDs := []string{res.ID}
+	if postApplyHash != "" {
+		for _, sibling := range run.ResolutionsFor(absRepo, req.File) {
+			if sibling.ID == "" || sibling.ID == res.ID {
+				continue
+			}
+			if sibling.Status != resolutions.StatusApplied && sibling.Status != resolutions.StatusValidationFailed {
+				continue
+			}
+			siblingPost := sibling.PostApplyContentHash
+			if siblingPost == "" {
+				siblingPost = sibling.PostApplyHash
+			}
+			if siblingPost != postApplyHash {
+				continue
+			}
+			if origPreHash != "" && sibling.OriginalContentHash != origPreHash {
+				continue
+			}
+			if origRegionID != "" && sibling.RegionID != "" && sibling.RegionID != origRegionID {
+				continue
+			}
+			siblingPrev := sibling.Status
+			sibling.Status = resolutions.StatusReverted
+			sibling.ApprovalStatus = resolutions.ApprovalExpired
+			sibling.ApprovedAt = time.Time{}
+			sibling.RevertedAt = now
+			if reanchored && restoredRegionID != "" {
+				sibling.RegionID = restoredRegionID
+			}
+			if reanchored && restoredHash != "" {
+				sibling.ContentHash = restoredHash
+			}
+			sibling = run.SaveResolution(sibling)
+			run.RecordResolutionEvent(resolutions.ResolutionEvent{
+				ResolutionID:   sibling.ID,
+				RunID:          sibling.RunID,
+				Repository:     sibling.Repository,
+				File:           sibling.File,
+				Actor:          resolutions.ActorUser,
+				Type:           resolutions.EventReverted,
+				PreviousStatus: siblingPrev,
+				NewStatus:      resolutions.StatusReverted,
+			})
+			revertedIDs = append(revertedIDs, sibling.ID)
+		}
+	}
+
 	return RollbackResult{
-		Resolution:         res,
-		AnalysisReanchored: reanchored,
+		Resolution:            res,
+		AnalysisReanchored:    reanchored,
+		RevertedResolutionIDs: revertedIDs,
 	}, nil
 }
 

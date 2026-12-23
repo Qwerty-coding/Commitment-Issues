@@ -750,15 +750,17 @@ func handleRevert(w http.ResponseWriter, r *http.Request, run *runstate.Run, res
 		warning = "File was restored on disk, but the stored analysis could not be re-anchored automatically. Refresh analysis before resolving again."
 	}
 	writeJSON(w, http.StatusOK, struct {
-		Success            bool                   `json:"success"`
-		Data               resolutions.Resolution `json:"data"`
-		AnalysisReanchored bool                   `json:"analysisReanchored"`
-		Warning            string                 `json:"warning,omitempty"`
+		Success               bool                   `json:"success"`
+		Data                  resolutions.Resolution `json:"data"`
+		AnalysisReanchored    bool                   `json:"analysisReanchored"`
+		RevertedResolutionIDs []string               `json:"revertedResolutionIds,omitempty"`
+		Warning               string                 `json:"warning,omitempty"`
 	}{
-		Success:            true,
-		Data:               rollbackResult.Resolution,
-		AnalysisReanchored: rollbackResult.AnalysisReanchored,
-		Warning:            warning,
+		Success:               true,
+		Data:                  rollbackResult.Resolution,
+		AnalysisReanchored:    rollbackResult.AnalysisReanchored,
+		RevertedResolutionIDs: rollbackResult.RevertedResolutionIDs,
+		Warning:               warning,
 	})
 }
 

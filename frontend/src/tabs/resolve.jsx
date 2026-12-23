@@ -448,22 +448,66 @@ function Resolve({
       if (!resp.ok || !payload?.success) {
         throw new Error(payload?.error?.message || payload?.error?.code || 'Revert failed')
       }
-      setResolutionsMap((prev) => ({ ...prev, [resId]: payload.data }))
+      const revertedRes = payload.data
+      const siblingIDs = Array.isArray(payload.revertedResolutionIds) ? payload.revertedResolutionIds : []
       const needsRefresh = payload.analysisReanchored === false
-      setItemAction(resId, {
-        inFlight: null,
-        confirmRevert: false,
-        diffOpen: false,
-        editing: false,
-        draft: undefined,
-        undoStack: [],
-        editedAfterApproval: false,
-        confirmApply: false,
-        analysisOutdated: needsRefresh,
-        warning: needsRefresh
-          ? (payload.warning || 'File was restored on disk, but the stored analysis could not be re-anchored automatically. Refresh analysis before resolving again.')
-          : null,
-        error: null,
+      setResolutionsMap((prev) => {
+        const next = { ...prev }
+        if (revertedRes) {
+          next[resId] = revertedRes
+        }
+        for (const siblingID of siblingIDs) {
+          if (siblingID && siblingID !== resId && next[siblingID]) {
+            next[siblingID] = {
+              ...next[siblingID],
+              status: 'reverted',
+              approvalStatus: 'expired',
+              approvedAt: undefined,
+              regionId: revertedRes?.regionId ?? next[siblingID].regionId,
+              contentHash: revertedRes?.contentHash ?? next[siblingID].contentHash,
+              revertedAt: revertedRes?.revertedAt ?? next[siblingID].revertedAt,
+            }
+          }
+        }
+        return next
+      })
+      setActionState((prev) => {
+        const next = {
+          ...prev,
+          [resId]: {
+            ...prev[resId],
+            inFlight: null,
+            confirmRevert: false,
+            diffOpen: false,
+            editing: false,
+            draft: undefined,
+            undoStack: [],
+            editedAfterApproval: false,
+            confirmApply: false,
+            analysisOutdated: needsRefresh,
+            warning: needsRefresh
+              ? (payload.warning || 'File was restored on disk, but the stored analysis could not be re-anchored automatically. Refresh analysis before resolving again.')
+              : null,
+            error: null,
+          },
+        }
+        for (const siblingID of siblingIDs) {
+          if (siblingID && siblingID !== resId && next[siblingID]) {
+            next[siblingID] = {
+              ...next[siblingID],
+              inFlight: null,
+              confirmRevert: false,
+              diffOpen: false,
+              editing: false,
+              draft: undefined,
+              undoStack: [],
+              editedAfterApproval: false,
+              confirmApply: false,
+              error: null,
+            }
+          }
+        }
+        return next
       })
     } catch (err) {
       setItemAction(resId, { inFlight: null, error: err.message })

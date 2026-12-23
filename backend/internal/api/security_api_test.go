@@ -211,6 +211,155 @@ func TestHandleApply_ReturnsAppliedResolutionIDs(t *testing.T) {
 	}
 }
 
+func TestHandleRevert_RevertsAllSiblingsFromCombinedApply(t *testing.T) {
+	content := "<<<<<<< ours\nfn_one();\nfn_two();\n=======\nfn_t1();\nfn_t2();\n>>>>>>> theirs\n"
+	repo, run, handler, _ := setupTestServerWithConflict(t, "pair.js", content)
+	analysis, _ := run.GetAnalysis(repo, "pair.js")
+	reg := analysis.ConflictRegions[0]
+
+	s1 := runstate.Suggestion{
+		ID:           runstate.SuggestionKey(repo, "pair.js", "k1"),
+		Repository:   repo,
+		File:         "pair.js",
+		CollisionKey: "k1",
+		RegionID:     "0",
+		Status:       runstate.StatusComplete,
+		Collision:    semantic.DiffItem{OurContent: "fn_one();"},
+	}
+	s2 := runstate.Suggestion{
+		ID:           runstate.SuggestionKey(repo, "pair.js", "k2"),
+		Repository:   repo,
+		File:         "pair.js",
+		CollisionKey: "k2",
+		RegionID:     "0",
+		Status:       runstate.StatusComplete,
+		Collision:    semantic.DiffItem{OurContent: "fn_two();"},
+	}
+	run.SaveSuggestion(repo, s1)
+	run.SaveSuggestion(repo, s2)
+
+	now := time.Now().UTC()
+	r1 := run.SaveResolution(resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   s1.ID,
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "pair.js",
+		CollisionKey:   "k1",
+		Revision:       1,
+		RegionID:       "0",
+		Base:           reg.Base,
+		Ours:           reg.Ours,
+		Theirs:         reg.Theirs,
+		Replacement:    "fn_one_merged();",
+		ContentHash:    analysis.ContentHash,
+		ContextHash:    analysis.RegionContextHashes["0"],
+		Status:         resolutions.StatusApproved,
+		ApprovalStatus: resolutions.ApprovalApproved,
+		ApprovedAt:     now,
+		CreatedAt:      now,
+	})
+	r2 := run.SaveResolution(resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   s2.ID,
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "pair.js",
+		CollisionKey:   "k2",
+		Revision:       1,
+		RegionID:       "0",
+		Base:           reg.Base,
+		Ours:           reg.Ours,
+		Theirs:         reg.Theirs,
+		Replacement:    "fn_two_merged();",
+		ContentHash:    analysis.ContentHash,
+		ContextHash:    analysis.RegionContextHashes["0"],
+		Status:         resolutions.StatusApproved,
+		ApprovalStatus: resolutions.ApprovalApproved,
+		ApprovedAt:     now,
+		CreatedAt:      now.Add(time.Millisecond),
+	})
+
+	body := func(id string) map[string]any {
+		return map[string]any{
+			"resolutionId":       id,
+			"repositoryRoot":     repo,
+			"file":               "pair.js",
+			"suggestionRevision": 1,
+		}
+	}
+
+	recApply := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/apply", body(r1.ID))
+	if recApply.Code != http.StatusOK {
+		t.Fatalf("apply failed: %d: %s", recApply.Code, recApply.Body.String())
+	}
+	var applyResp struct {
+		AppliedResolutionIDs []string `json:"appliedResolutionIds"`
+	}
+	if err := json.NewDecoder(recApply.Body).Decode(&applyResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(applyResp.AppliedResolutionIDs) != 2 {
+		t.Fatalf("expected 2 appliedResolutionIds, got %v", applyResp.AppliedResolutionIDs)
+	}
+
+	recRev := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/revert", body(r1.ID))
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("revert failed: %d: %s", recRev.Code, recRev.Body.String())
+	}
+	var revResp struct {
+		Success               bool     `json:"success"`
+		AnalysisReanchored    bool     `json:"analysisReanchored"`
+		RevertedResolutionIDs []string `json:"revertedResolutionIds"`
+	}
+	if err := json.NewDecoder(recRev.Body).Decode(&revResp); err != nil {
+		t.Fatal(err)
+	}
+	if !revResp.AnalysisReanchored {
+		t.Fatalf("expected analysisReanchored=true")
+	}
+	if len(revResp.RevertedResolutionIDs) != 2 {
+		t.Fatalf("expected 2 revertedResolutionIds ([%s, %s]), got %v", r1.ID, r2.ID, revResp.RevertedResolutionIDs)
+	}
+
+	for _, id := range []string{r1.ID, r2.ID} {
+		got, ok := run.GetResolution(id)
+		if !ok {
+			t.Fatalf("resolution %s missing after revert", id)
+		}
+		if got.Status != resolutions.StatusReverted {
+			t.Errorf("resolution %s status = %q, want reverted", id, got.Status)
+		}
+		if got.ApprovalStatus != resolutions.ApprovalExpired || !got.ApprovedAt.IsZero() {
+			t.Errorf("resolution %s approval not expired/cleared: %s / %v", id, got.ApprovalStatus, got.ApprovedAt)
+		}
+		foundReverted := false
+		for _, ev := range run.ResolutionEvents(id) {
+			if ev.Type == resolutions.EventReverted {
+				foundReverted = true
+				break
+			}
+		}
+		if !foundReverted {
+			t.Errorf("resolution %s missing EventReverted audit event", id)
+		}
+		for _, action := range []string{"preview", "approve", "apply"} {
+			rec := doPostJSON(t, handler, "/api/resolutions/"+id+"/"+action, body(id))
+			if rec.Code != http.StatusConflict {
+				t.Errorf("expected 409 for %s on reverted sibling %s, got %d: %s", action, id, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	restored, err := os.ReadFile(filepath.Join(repo, "pair.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restored) != content {
+		t.Fatalf("disk file not restored byte-for-byte:\ngot: %q\nwant: %q", string(restored), content)
+	}
+}
+
 func TestHandlePreview_RecordsActualPreviousStatus(t *testing.T) {
 	content := "<<<<<<< ours\nfn_ours();\n=======\nfn_theirs();\n>>>>>>> theirs\n"
 	repo, run, handler, _ := setupTestServerWithConflict(t, "prev.js", content)
