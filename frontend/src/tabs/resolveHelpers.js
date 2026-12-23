@@ -25,6 +25,8 @@ export function statusLabel(status) {
       return 'Failed'
     case 'no_suggestion':
       return 'No suggestion'
+    case 'generating':
+      return 'Generating'
     case 'validation_failed':
       return 'Validation failed'
     case 'complete':
@@ -121,7 +123,8 @@ export function findMatchingRegion(analysisList, item) {
  * /api/suggestions omitted it (e.g. concurrent request deduping), had no
  * suggestion, or failed. Unmatched suggestions are also preserved.
  */
-export function mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter = '') {
+export function mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter = '', options = {}) {
+  const { suggestionsLoading = false } = options
   const safeSuggestions = Array.isArray(suggestions) ? suggestions : []
   const safeAnalyses = Array.isArray(analysisList)
     ? (fileFilter ? analysisList.filter((a) => a.file === fileFilter) : analysisList)
@@ -149,7 +152,7 @@ export function mergeConflictsWithSuggestions(suggestions, analysisList, fileFil
           repository: analysis.repository || '',
           collisionKey: `${analysis.file}||Region|region_${region.index}|${region.startLine}-${region.endLine}`,
           regionId,
-          status: 'no_suggestion',
+          status: suggestionsLoading ? 'generating' : 'no_suggestion',
           collision: {
             type: 'COLLISION',
             kind: 'Region',

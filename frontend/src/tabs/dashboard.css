@@ -3,6 +3,7 @@
   padding: 20px 24px;
   background: var(--bg, #f8f9fb);
   color: var(--text-primary, #101828);
+  font-size: 14px;
 }
 
 .overview-shell {
@@ -32,15 +33,23 @@
 
 .overview-heading h1 {
   margin: 0;
-  font-size: 16px;
+  font-size: 22px;
   font-weight: 600;
+  line-height: 1.3;
   color: var(--text-primary, #101828);
 }
 
 .overview-repo-line {
-  margin: 3px 0 0;
-  font-size: 12.5px;
+  margin: 4px 0 0;
+  font-size: 13px;
   color: var(--text-secondary, #475467);
+}
+
+.overview-summary-line {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary, #101828);
 }
 
 .overview-btn,
@@ -48,8 +57,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 5px 10px;
-  font-size: 12px;
+  padding: 5px 12px;
+  font-size: 14px;
   font-weight: 500;
   border-radius: 4px;
   border: 1px solid var(--card-border, #e1e4e8);
@@ -61,8 +70,7 @@
 }
 
 .overview-link-btn {
-  padding: 3px 8px;
-  font-size: 11.5px;
+  padding: 4px 10px;
 }
 
 .overview-btn:hover:not(:disabled),
@@ -75,37 +83,10 @@
   cursor: not-allowed;
 }
 
-.overview-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.overview-kpi {
-  background: var(--card-bg, #ffffff);
-  border: 1px solid var(--card-border, #e1e4e8);
-  border-radius: 4px;
-  padding: 10px 12px;
-  min-width: 0;
-}
-
-.overview-kpi-label {
-  font-size: 11.5px;
-  color: var(--text-secondary, #475467);
-}
-
-.overview-kpi-value {
-  margin-top: 4px;
-  font-size: 18px;
-  font-weight: 600;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: var(--text-primary, #101828);
-}
-
 .overview-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  gap: 12px;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 14px;
   align-items: start;
 }
 
@@ -122,12 +103,22 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 12px;
-  font-size: 12px;
-  font-weight: 600;
+  padding: 9px 14px;
   background: var(--code-bg, #f6f8fa);
   border-bottom: 1px solid var(--card-border, #e1e4e8);
   color: var(--text-primary, #101828);
+}
+
+.overview-panel-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary, #101828);
+}
+
+.overview-panel-count {
+  font-size: 12.5px;
+  color: var(--text-muted, #667085);
 }
 
 .overview-table-wrap {
@@ -137,19 +128,19 @@
 .overview-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 14px;
 }
 
 .overview-table th,
 .overview-table td {
-  padding: 8px 12px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--card-border, #e1e4e8);
   text-align: left;
   vertical-align: middle;
 }
 
 .overview-table thead th {
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary, #475467);
   background: var(--card-bg, #ffffff);
@@ -161,7 +152,7 @@
 }
 
 .overview-file-cell {
-  max-width: 320px;
+  max-width: 340px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -183,7 +174,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 12px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--card-border, #e1e4e8);
 }
 
@@ -196,7 +187,7 @@
 }
 
 .overview-conflict-name {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--text-primary, #101828);
   overflow: hidden;
@@ -206,7 +197,7 @@
 
 .overview-conflict-sub {
   margin-top: 2px;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--text-muted, #667085);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -216,21 +207,21 @@
 .overview-conflict-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .overview-list-empty {
-  padding: 16px 12px;
-  font-size: 12px;
+  padding: 16px 14px;
+  font-size: 14px;
   color: var(--text-muted, #667085);
 }
 
 .overview-status {
   display: inline-block;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 3px;
   border: 1px solid var(--card-border, #e1e4e8);
   background: var(--code-bg, #f6f8fa);
@@ -306,7 +297,7 @@
 .overview-empty p,
 .overview-state p {
   margin: 0 0 12px;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--text-secondary, #475467);
 }
 
@@ -321,10 +312,6 @@
 }
 
 @media (max-width: 960px) {
-  .overview-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .overview-grid {
     grid-template-columns: 1fr;
   }

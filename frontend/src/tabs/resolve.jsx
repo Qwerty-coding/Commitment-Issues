@@ -27,16 +27,24 @@ function Resolve({
   const location = useLocation()
   const query = new URLSearchParams(location.search)
   const fileFilter = query.get('file') || ''
+  const regionParam = query.get('region') ?? ''
+  const collisionParam = query.get('collision') || ''
 
   const [suggestions, setSuggestions] = useState([])
   const [resolutionsMap, setResolutionsMap] = useState({})
   const [analysisList, setAnalysisList] = useState([])
   const [meta, setMeta] = useState(null)
   const [error, setError] = useState(null)
+  const [suggestionsStatus, setSuggestionsStatus] = useState({ key: '', state: 'loading', error: null })
   const [globalError, setGlobalError] = useState(null)
   const [loadedKey, setLoadedKey] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
   const fetchKey = `${fileFilter}|${reloadKey}`
+  const suggestionsState = suggestionsStatus.key === fetchKey ? suggestionsStatus.state : 'loading'
+  const suggestionsError = suggestionsStatus.key === fetchKey ? suggestionsStatus.error : null
+  const targetKey = `${fileFilter}|${regionParam}|${collisionParam}|${reloadKey}`
+  const selectedRegionRef = useRef(null)
+  const appliedTargetKeyRef = useRef('')
 
   const routeSig = `${location.pathname}|${initialInspectorOpen}|${initialInspectorTab}`
   const [inspectorOverride, setInspectorOverride] = useState({
@@ -152,87 +160,198 @@ function Resolve({
   useEffect(() => {
     const controller = new AbortController()
     const requestKey = fetchKey
+    const reqTargetKey = targetKey
     const sugUrl = fileFilter
       ? `${API_BASE}/api/suggestions?file=${encodeURIComponent(fileFilter)}`
       : `${API_BASE}/api/suggestions`
+    const resUrl = fileFilter
+      ? `${API_BASE}/api/resolutions?file=${encodeURIComponent(fileFilter)}`
+      : `${API_BASE}/api/resolutions`
+    const analysisUrl = fileFilter
+      ? `${API_BASE}/api/analysis?file=${encodeURIComponent(fileFilter)}`
+      : `${API_BASE}/api/analysis`
 
-    fetchJson(sugUrl, { signal: controller.signal })
-      .then(async (payload) => {
-        const items = payload.data || []
-        const resUrl = fileFilter
-          ? `${API_BASE}/api/resolutions?file=${encodeURIComponent(fileFilter)}`
-          : `${API_BASE}/api/resolutions`
-        const analysisUrl = fileFilter
-          ? `${API_BASE}/api/analysis?file=${encodeURIComponent(fileFilter)}`
-          : `${API_BASE}/api/analysis`
+    const pickTargetKey = (merged, prevKey) => {
+      if (appliedTargetKeyRef.current !== reqTargetKey && (regionParam !== '' || collisionParam)) {
+        const idx = merged.findIndex((it) => {
+          if (regionParam !== '') {
+            return String(it.regionId ?? '') === String(regionParam) || it.collision?.name === `region_${regionParam}`
+          }
+          return (
+            it.collisionKey === collisionParam ||
+            it.collision?.identity === collisionParam ||
+            it.collision?.name === collisionParam
+          )
+        })
+        if (idx >= 0) {
+          appliedTargetKeyRef.current = reqTargetKey
+          return getItemKey(merged[idx], idx)
+        }
+      }
+      if (prevKey && merged.some((it, i) => getItemKey(it, i) === prevKey)) {
+        return prevKey
+      }
+      const prevTarget = selectedRegionRef.current
+      if (prevTarget) {
+        const idx = merged.findIndex(
+          (it) =>
+            it.file === prevTarget.file &&
+            ((prevTarget.regionId !== '' && String(it.regionId ?? '') === prevTarget.regionId) ||
+              (prevTarget.collisionKey && it.collisionKey === prevTarget.collisionKey)),
+        )
+        if (idx >= 0) {
+          return getItemKey(merged[idx], idx)
+        }
+      }
+      return merged.length > 0 ? getItemKey(merged[0], 0) : ''
+    }
 
-        const [resResult, analysisResult] = await Promise.allSettled([
-          fetchJson(resUrl, { signal: controller.signal }),
-          fetchJson(analysisUrl, { signal: controller.signal }),
-        ])
-        if (controller.signal.aborted) return
-
-        const nextResMap = {}
-        const newestBySuggestion = {}
-        if (resResult.status === 'fulfilled' && Array.isArray(resResult.value?.data)) {
-          resResult.value.data.forEach((r) => {
-            if (!r?.id) return
-            nextResMap[r.id] = r
-            if (r.suggestionId) {
-              const prev = newestBySuggestion[r.suggestionId]
-              const rTime = r.createdAt ? Date.parse(r.createdAt) : 0
-              const pTime = prev?.createdAt ? Date.parse(prev.createdAt) : 0
-              if (!prev || rTime > pTime || (rTime === pTime && r.id > prev.id)) {
-                newestBySuggestion[r.suggestionId] = r
-              }
+    const buildResMap = (rawList) => {
+      const nextResMap = {}
+      const newestBySuggestion = {}
+      if (Array.isArray(rawList)) {
+        rawList.forEach((r) => {
+          if (!r?.id) return
+          nextResMap[r.id] = r
+          if (r.suggestionId) {
+            const prev = newestBySuggestion[r.suggestionId]
+            const rTime = r.createdAt ? Date.parse(r.createdAt) : 0
+            const pTime = prev?.createdAt ? Date.parse(prev.createdAt) : 0
+            if (!prev || rTime > pTime || (rTime === pTime && r.id > prev.id)) {
+              newestBySuggestion[r.suggestionId] = r
             }
-          })
+          }
+        })
+      }
+      return { nextResMap, newestBySuggestion }
+    }
+
+    const normalizeSuggestions = (items, newestBySuggestion) =>
+      items.map((it) => {
+        const newest = it?.id ? newestBySuggestion[it.id] : null
+        if (newest && newest.id && newest.id !== it.resolutionId) {
+          return { ...it, resolutionId: newest.id }
+        }
+        return it
+      })
+
+    let analysisData = []
+    let analysisHasRegions = false
+    let resState = { nextResMap: {}, newestBySuggestion: {} }
+    let suggestionsSettled = false
+    let analysisErr = null
+    let chosenTarget = null
+
+    const rememberTarget = (merged, key) => {
+      const idx = merged.findIndex((it, i) => getItemKey(it, i) === key)
+      if (idx >= 0) {
+        const it = merged[idx]
+        chosenTarget = {
+          file: it.file,
+          regionId: String(it.regionId ?? ''),
+          collisionKey: it.collisionKey || '',
+        }
+        selectedRegionRef.current = chosenTarget
+      }
+      return key
+    }
+
+    const analysisPromise = Promise.allSettled([
+      fetchJson(analysisUrl, { signal: controller.signal }),
+      fetchJson(resUrl, { signal: controller.signal }),
+    ]).then(([analysisResult, resResult]) => {
+      if (controller.signal.aborted) return
+
+      if (resResult.status === 'fulfilled') {
+        resState = buildResMap(resResult.value?.data)
+        setResolutionsMap(resState.nextResMap)
+      }
+
+      if (analysisResult.status === 'fulfilled' && analysisResult.value?.data) {
+        const raw = analysisResult.value.data
+        analysisData = Array.isArray(raw) ? raw : [raw]
+        setAnalysisList(analysisData)
+        const mergedImmediate = mergeConflictsWithSuggestions([], analysisData, fileFilter, {
+          suggestionsLoading: !suggestionsSettled,
+        })
+        analysisHasRegions = mergedImmediate.length > 0
+        if (analysisHasRegions) {
+          setError(null)
+          setSelectedKey((prev) => rememberTarget(mergedImmediate, pickTargetKey(mergedImmediate, prev)))
+          setLoadedKey(requestKey)
+        }
+      } else if (analysisResult.status === 'rejected' && !isAbort(analysisResult.reason)) {
+        analysisErr = analysisResult.reason
+      }
+    })
+
+    const suggestionsPromise = fetchJson(sugUrl, { signal: controller.signal })
+      .then(async (payload) => {
+        if (controller.signal.aborted) return
+        await analysisPromise
+        if (controller.signal.aborted) return
+        suggestionsSettled = true
+
+        const items = Array.isArray(payload?.data) ? payload.data : []
+        const hasNewRes = items.some((it) => it?.resolutionId && !resState.nextResMap[it.resolutionId])
+        if (hasNewRes) {
+          try {
+            const refreshed = await fetchJson(resUrl, { signal: controller.signal })
+            if (controller.signal.aborted) return
+            resState = buildResMap(refreshed?.data)
+            setResolutionsMap(resState.nextResMap)
+          } catch (resErr) {
+            if (isAbort(resErr)) return
+            console.warn('Could not refresh resolutions after suggestions:', resErr)
+          }
         }
 
-        const normalizedItems = items.map((it) => {
-          const newest = it?.id ? newestBySuggestion[it.id] : null
-          if (newest && newest.id && newest.id !== it.resolutionId) {
-            return { ...it, resolutionId: newest.id }
-          }
-          return it
+        const normalizedItems = normalizeSuggestions(items, resState.newestBySuggestion)
+        const merged = mergeConflictsWithSuggestions(normalizedItems, analysisData, fileFilter, {
+          suggestionsLoading: false,
         })
 
-        let nextAnalysisList = []
-        if (analysisResult.status === 'fulfilled' && analysisResult.value?.data) {
-          const raw = analysisResult.value.data
-          nextAnalysisList = Array.isArray(raw) ? raw : [raw]
-        }
-
-        const merged = mergeConflictsWithSuggestions(normalizedItems, nextAnalysisList, fileFilter)
-
         setSuggestions(normalizedItems)
-        setResolutionsMap(nextResMap)
-        setAnalysisList(nextAnalysisList)
         setMeta(payload.meta || null)
+        setSuggestionsStatus({ key: requestKey, state: 'ready', error: null })
         setError(null)
-        if (merged.length > 0) {
-          setSelectedKey((prev) => {
-            if (prev && merged.some((it, i) => getItemKey(it, i) === prev)) return prev
-            return getItemKey(merged[0], 0)
-          })
-        } else {
-          setSelectedKey('')
-        }
+        if (chosenTarget) selectedRegionRef.current = chosenTarget
+        setSelectedKey((prev) => rememberTarget(merged, pickTargetKey(merged, prev)))
         setLoadedKey(requestKey)
       })
-      .catch((err) => {
+      .catch(async (err) => {
         if (isAbort(err)) return
+        await analysisPromise
+        if (controller.signal.aborted) return
+        suggestionsSettled = true
         console.error('Error fetching suggestions:', err)
+
         setSuggestions([])
-        setResolutionsMap({})
-        setAnalysisList([])
         setMeta(null)
-        setError({ message: err.message, code: err.code || '' })
-        setLoadedKey(requestKey)
+
+        if (analysisHasRegions) {
+          // Keep conflicts from /api/analysis usable even if suggestions failed.
+          setSuggestionsStatus({
+            key: requestKey,
+            state: 'error',
+            error: { message: err.message, code: err.code || '' },
+          })
+          setError(null)
+          setLoadedKey(requestKey)
+        } else {
+          const finalErr = err || analysisErr
+          setResolutionsMap({})
+          setAnalysisList([])
+          setSuggestionsStatus({ key: requestKey, state: 'error', error: null })
+          setError({ message: finalErr.message, code: finalErr.code || '' })
+          setLoadedKey(requestKey)
+        }
       })
+
+    void suggestionsPromise
 
     return () => controller.abort()
-  }, [fileFilter, fetchKey])
+  }, [fileFilter, regionParam, collisionParam, fetchKey, targetKey])
 
   const loading = loadedKey !== fetchKey
 
@@ -608,8 +727,11 @@ function Resolve({
   // Merge all conflict regions from /api/analysis with /api/suggestions so no
   // conflict is ever hidden due to deduping, failure, or missing suggestion.
   const allConflicts = useMemo(
-    () => mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter),
-    [suggestions, analysisList, fileFilter],
+    () =>
+      mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter, {
+        suggestionsLoading: suggestionsState === 'loading',
+      }),
+    [suggestions, analysisList, fileFilter, suggestionsState],
   )
 
   const displayItems = useMemo(
@@ -688,6 +810,13 @@ function Resolve({
   const confirmApplyTimer = useRef(null)
 
   useLayoutEffect(() => {
+    if (selectedItem) {
+      selectedRegionRef.current = {
+        file: selectedItem.file,
+        regionId: String(selectedItem.regionId ?? ''),
+        collisionKey: selectedItem.collisionKey || '',
+      }
+    }
     keyStateRef.current = {
       filteredItems,
       activeKey: activeEntry?.key || '',
@@ -761,7 +890,7 @@ function Resolve({
 
       const item = st.selectedItem
       const resId = st.selectedResId
-      if (!item || !resId || item.status === 'failed' || item.status === 'no_suggestion') return
+      if (!item || !resId || item.status === 'failed' || item.status === 'no_suggestion' || item.status === 'generating') return
 
       const resolution = st.selectedResolution
       const actions = st.selectedActions
@@ -943,6 +1072,7 @@ function Resolve({
   const isManualReview = currentStatus === 'manual_review' || selectedItem?.status === 'manual_review'
   const isGenFailed = selectedItem?.status === 'failed'
   const isNoSuggestion = selectedItem?.status === 'no_suggestion'
+  const isGenerating = selectedItem?.status === 'generating'
   const isValFailed =
     currentStatus === 'validation_failed' ||
     validationStatus === 'failed' ||
@@ -987,6 +1117,7 @@ function Resolve({
     Boolean(selectedResId) &&
     !isGenFailed &&
     !isNoSuggestion &&
+    !isGenerating &&
     !isApplied &&
     !isReverted &&
     !isStale &&
@@ -1089,6 +1220,23 @@ function Resolve({
         </div>
       )}
 
+      {suggestionsError && (
+        <div className="resolve-banner resolve-banner-warning" role="alert">
+          <div>
+            <strong>
+              {PROVIDER_ERROR_CODES.has(suggestionsError.code)
+                ? 'AI Provider Unavailable:'
+                : 'Suggestions could not be loaded:'}
+            </strong>{' '}
+            {suggestionsError.code ? `${suggestionsError.code}: ` : ''}
+            {suggestionsError.message}
+          </div>
+          <button type="button" className="resolve-btn resolve-btn-sm" onClick={retry}>
+            Retry
+          </button>
+        </div>
+      )}
+
       {hasPartialFailure && (
         <div className="resolve-banner resolve-banner-warning" role="status">
           <div>
@@ -1154,6 +1302,7 @@ function Resolve({
                         type="button"
                         role="tab"
                         aria-selected={isSelected}
+                        title={displayName}
                         className={`resolve-list-item${isSelected ? ' active' : ''}`}
                         onClick={() => setSelectedKey(key)}
                       >
@@ -1192,17 +1341,19 @@ function Resolve({
             <div className="resolve-breadcrumb">
               {selectedItem && (
                 <>
-                  <span className="resolve-mono">{selectedItem.file}</span>
+                  <span className="resolve-mono resolve-file-crumb" title={selectedItem.file}>{selectedItem.file}</span>
                   <span className="resolve-muted">›</span>
-                  <span className="resolve-mono resolve-strong">
+                  <span className="resolve-mono resolve-strong resolve-name-crumb" title={selectedDisplayName}>
                     {selectedDisplayName}
-                    {selectedItem.collision?.line ? ` · Line ${selectedItem.collision.line}` : ''}
                   </span>
+                  {selectedItem.collision?.line ? (
+                    <span className="resolve-muted">· Line {selectedItem.collision.line}</span>
+                  ) : null}
                   {selectedItem.regionId !== undefined && selectedItem.regionId !== '' && (
-                    <span className="resolve-muted resolve-mono">Region #{selectedItem.regionId}</span>
+                    <span className="resolve-muted">Region #{selectedItem.regionId}</span>
                   )}
                   {selectedItem.revision && (
-                    <span className="resolve-muted resolve-mono">Rev {selectedItem.revision}</span>
+                    <span className="resolve-muted">Rev {selectedItem.revision}</span>
                   )}
                 </>
               )}
@@ -1250,6 +1401,14 @@ function Resolve({
             {selectedItem && (
               <>
                 {/* Problem / state banners */}
+                {isGenerating && (
+                  <div className="resolve-banner" role="status">
+                    <div>
+                      <strong>Generating suggestion…</strong> Conflict details are available while the proposal loads in the background.
+                    </div>
+                  </div>
+                )}
+
                 {isNoSuggestion && (
                   <div className="resolve-banner resolve-banner-warning" role="status">
                     <div>
@@ -1371,7 +1530,7 @@ function Resolve({
                     onClick={() => setBaseExpanded((prev) => !prev)}
                   >
                     <span>Base</span>
-                    <span className="resolve-muted resolve-mono">{baseExpanded ? 'Hide [b]' : 'Show [b]'}</span>
+                    <span className="resolve-muted">{baseExpanded ? 'Hide [b]' : 'Show [b]'}</span>
                   </button>
                   {baseExpanded && (
                     <div className="resolve-base-code">
@@ -1389,7 +1548,7 @@ function Resolve({
                 <div className="resolve-split-container" ref={splitContainerRef}>
                   <div
                     className="resolve-split-top"
-                    style={{ flex: isGenFailed || isNoSuggestion ? '1 1 0' : `${evidenceRatio} 1 0` }}
+                    style={{ flex: isGenFailed || isNoSuggestion || isGenerating ? '1 1 0' : `${evidenceRatio} 1 0` }}
                   >
                     <div className="resolve-sbs-grid">
                       <div className="resolve-panel resolve-panel-ours resolve-fill-panel">
@@ -1436,7 +1595,7 @@ function Resolve({
                     </div>
                   </div>
 
-                  {!isGenFailed && !isNoSuggestion && (
+                  {!isGenFailed && !isNoSuggestion && !isGenerating && (
                     <>
                       <div
                         className="resolve-splitter"
@@ -1460,7 +1619,7 @@ function Resolve({
                         <div className="resolve-meta-line">
                           <div className="resolve-meta-group">
                             <span className="resolve-muted">Provider:</span>
-                            <span className="resolve-mono">{providerText || '—'}</span>
+                            <span>{providerText || '—'}</span>
                           </div>
                           <div className="resolve-meta-group">
                             {verification && !codeEdited ? (
@@ -1508,7 +1667,7 @@ function Resolve({
                             <div className="resolve-panel-header">
                               <span>
                                 Validation: {validationLabel(selectedActions.validationDetails.validationStatus || validationStatus)}
-                                <span className="resolve-muted resolve-mono" style={{ marginLeft: 8, fontWeight: 400 }}>
+                                <span className="resolve-muted" style={{ marginLeft: 8, fontWeight: 400 }}>
                                   exit {selectedActions.validationDetails.validationExitCode ?? 0} ·{' '}
                                   {formatDuration(selectedActions.validationDetails.validationDuration)}
                                 </span>
@@ -1533,7 +1692,7 @@ function Resolve({
                                 selectedActions.validationDetails.data.length > 0 && (
                                   <ul className="resolve-audit-list">
                                     {selectedActions.validationDetails.data.map((ev) => (
-                                      <li key={ev.sequence || `${ev.type}-${ev.timestamp}`} className="resolve-mono">
+                                      <li key={ev.sequence || `${ev.type}-${ev.timestamp}`}>
                                         <span>{ev.type}</span>
                                         <span className="resolve-muted">
                                           {ev.previousStatus ? `${ev.previousStatus} → ${ev.newStatus}` : ev.newStatus}
@@ -1692,7 +1851,7 @@ function Resolve({
           </div>
 
           {/* Pinned action bar at the bottom of the workspace */}
-          {selectedItem && !isGenFailed && !isNoSuggestion && selectedResId && (
+          {selectedItem && !isGenFailed && !isNoSuggestion && !isGenerating && selectedResId && (
             <footer className="resolve-action-bar" aria-label="Patch actions">
               <div className="resolve-stepper" aria-label="Patch safety workflow">
                 {[

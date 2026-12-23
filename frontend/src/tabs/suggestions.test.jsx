@@ -103,7 +103,8 @@ describe('Suggestions / Resolve Workspace', () => {
     )
 
     await waitFor(() => expect(screen.getAllByText('src/calc.js').length).toBeGreaterThan(0))
-    expect(screen.getByText(/calculate · Line 42/i)).toBeInTheDocument()
+    expect(screen.getAllByText('calculate').length).toBeGreaterThan(0)
+    expect(screen.getByText(/· Line 42/i)).toBeInTheDocument()
     expect(screen.getByText('Not verified')).toBeInTheDocument()
     expect(screen.getByText(/Unified both addition and multiplication/i)).toBeInTheDocument()
   })
@@ -1091,6 +1092,109 @@ describe('Suggestions / Resolve Workspace', () => {
     } finally {
       window.requestAnimationFrame = originalRaf
     }
+  })
+
+  it('shows conflicts from /api/analysis immediately with Generating state and isolates failed suggestions', async () => {
+    const analysisTwo = [
+      {
+        file: 'conflicts/sample2.py',
+        repository: 'my-repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 61,
+            endLine: 80,
+            base: '',
+            ours: 'def first_fn():\n    return 1',
+            theirs: 'def first_fn():\n    return 2',
+          },
+          {
+            index: 1,
+            startLine: 144,
+            endLine: 160,
+            base: '',
+            ours: 'def second_fn():\n    return 3',
+            theirs: 'def second_fn():\n    return 4',
+          },
+        ],
+        smartDiff: { collisions: [] },
+      },
+    ]
+
+    let resolveSuggestions
+    const pendingSuggestions = new Promise((resolve) => {
+      resolveSuggestions = resolve
+    })
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return pendingSuggestions
+      }
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: analysisTwo }) })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [mockResolution] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/resolve?file=conflicts/sample2.py&region=1']}>
+        <Resolve />
+      </MemoryRouter>
+    )
+
+    // Both conflicts render immediately while /api/suggestions is still pending,
+    // and ?region=1 selects second_fn directly.
+    const secondTab = await screen.findByRole('tab', { name: /second_fn/i })
+    expect(secondTab).toHaveAttribute('aria-selected', 'true')
+    expect(secondTab).toHaveAttribute('title', 'second_fn')
+    expect(secondTab).toHaveTextContent('Generating')
+    expect(screen.getByText(/Generating suggestion/i)).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /first_fn/i })).toHaveTextContent('Generating')
+
+    // Now resolve suggestions: region 0 succeeds, region 1 fails.
+    resolveSuggestions({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [
+          {
+            id: 'sug-r0',
+            file: 'conflicts/sample2.py',
+            regionId: '0',
+            repository: 'my-repo',
+            collisionKey: 'k0',
+            collision: { kind: 'Region', name: 'region_0', line: 61 },
+            resolutionId: 'res-1',
+            status: 'proposed',
+            resolution: { explanation: 'Merged first_fn', suggested_code: 'def first_fn():\n    return 5' },
+          },
+          {
+            id: 'sug-r1',
+            file: 'conflicts/sample2.py',
+            regionId: '1',
+            repository: 'my-repo',
+            collisionKey: 'k1',
+            collision: { kind: 'Region', name: 'region_1', line: 144 },
+            status: 'failed',
+            errorCode: 'TIMEOUT',
+            errorMessage: 'Model timed out',
+          },
+        ],
+        meta: { total: 2, failed: 1, retryable: true },
+      }),
+    })
+
+    // Region 1 remains selected and shows its failure without blocking region 0.
+    expect(await screen.findByText(/Generation failed:/i)).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /second_fn/i })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: /first_fn/i })).toHaveTextContent('Proposed')
+
+    fireEvent.click(screen.getByRole('tab', { name: /first_fn/i }))
+    expect(await screen.findByRole('button', { name: /Preview Diff/i })).toBeEnabled()
   })
 
   it('shows empty filter state and Clear filters instead of falling back to first item', async () => {

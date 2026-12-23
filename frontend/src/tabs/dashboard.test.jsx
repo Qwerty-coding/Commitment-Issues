@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import Dashboard from './dashboard'
 
@@ -21,7 +21,7 @@ afterEach(() => {
 })
 
 describe('Dashboard / Overview', () => {
-  it('renders plain Overview heading without a hardcoded name or emoji', async () => {
+  it('renders plain Overview heading without a hardcoded name, unknown arrow, Refresh button, or emoji', async () => {
     render(
       <MemoryRouter>
         <Dashboard />
@@ -30,11 +30,12 @@ describe('Dashboard / Overview', () => {
     await waitFor(() => expect(screen.getByText('Merge Analysis Overview')).toBeInTheDocument())
     expect(screen.queryByText(/Mahak/)).toBeNull()
     expect(screen.queryByText(/unknown/i)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Refresh Analysis/i })).not.toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u)
     expect(screen.getByRole('link', { name: 'Open Compare' })).toHaveAttribute('href', '/compare')
   })
 
-  it('renders KPI counts, conflicted files table, real symbol names, and omits missing Risk data', async () => {
+  it('renders single summary line, View button, hides Open row badges, and links Resolve to exact conflict', async () => {
     globalThis.fetch = vi.fn((url) => {
       const u = String(url)
       if (u.includes('/api/repository')) {
@@ -64,12 +65,30 @@ describe('Dashboard / Overview', () => {
                     ours: 'def capture_payment(self):\n    pass',
                     theirs: 'def capture_payment(self):\n    return 2',
                   },
+                  {
+                    index: 2,
+                    startLine: 220,
+                    ours: 'def finalize_order(self):\n    pass',
+                    theirs: 'def finalize_order(self):\n    return 3',
+                  },
                 ],
                 smartDiff: {
                   collisions: [],
                   our_changes: [{ name: 'a' }],
-                  their_changes: [{ name: 'b' }, { name: 'c' }],
+                  their_changes: [{ name: 'b' }],
                 },
+              },
+              {
+                file: 'conflicts/sampleConflict.js',
+                conflictRegions: [
+                  {
+                    index: 0,
+                    startLine: 4,
+                    ours: 'function auth() { return 1; }',
+                    theirs: 'function auth() { return 2; }',
+                  },
+                ],
+                smartDiff: { collisions: [], our_changes: [], their_changes: [] },
               },
             ],
           }),
@@ -116,24 +135,49 @@ describe('Dashboard / Overview', () => {
       </MemoryRouter>
     )
 
-    expect(await screen.findByText('apply_discounts')).toBeInTheDocument()
-    expect(screen.queryByText('region_0')).not.toBeInTheDocument()
-    expect(screen.queryByText('Risk')).not.toBeInTheDocument()
-    expect(screen.queryByText(/High-Impact/i)).not.toBeInTheDocument()
-    expect(screen.getByText('Proposed')).toBeInTheDocument()
-    expect(screen.queryByText('Reverted')).not.toBeInTheDocument()
-    const summary = screen.getByLabelText('Merge summary')
-    expect(within(summary).getByText('1 / 2')).toBeInTheDocument()
+    expect(await screen.findByText('2 files · 4 conflicts · 1 applied')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Refresh Analysis/i })).not.toBeInTheDocument()
+
     const filesTable = screen.getByLabelText('Conflicted files')
-    expect(within(filesTable).getByText('Ours / Theirs')).toBeInTheDocument()
-    expect(within(filesTable).getAllByText('1 / 2')).toHaveLength(2)
-    expect(screen.getByRole('link', { name: 'Open' })).toHaveAttribute(
-      'href',
-      '/resolve?file=conflicts%2Fsample2.py',
+    expect(within(filesTable).queryByText('Changes')).not.toBeInTheDocument()
+    expect(within(filesTable).queryByText('Ours / Theirs')).not.toBeInTheDocument()
+    expect(within(filesTable).queryByText('Risk')).not.toBeInTheDocument()
+
+    const viewLinks = within(filesTable).getAllByRole('link', { name: 'View' })
+    expect(viewLinks).toHaveLength(2)
+    expect(viewLinks[0]).toHaveAttribute('href', '/resolve?file=conflicts%2Fsample2.py')
+    expect(viewLinks[1]).toHaveAttribute('href', '/resolve?file=conflicts%2FsampleConflict.js')
+
+    const conflictsPanel = screen.getByLabelText('Conflicts list')
+    expect(within(conflictsPanel).getByText('apply_discounts')).toBeInTheDocument()
+    expect(within(conflictsPanel).getByText('Proposed')).toBeInTheDocument()
+    expect(within(conflictsPanel).queryByText('Reverted')).not.toBeInTheDocument()
+    expect(within(conflictsPanel).queryByText('Open')).not.toBeInTheDocument()
+
+    const resolveLinks = within(conflictsPanel).getAllByRole('link', { name: 'Resolve' })
+    expect(resolveLinks).toHaveLength(3)
+    expect(resolveLinks[0]).toHaveAttribute('href', '/resolve?file=conflicts%2Fsample2.py&region=0')
+    expect(resolveLinks[1]).toHaveAttribute('href', '/resolve?file=conflicts%2Fsample2.py&region=2')
+    expect(resolveLinks[2]).toHaveAttribute('href', '/resolve?file=conflicts%2FsampleConflict.js&region=0')
+  })
+
+  it('reloads Overview data when the top bar dispatches ci:refresh-analysis', async () => {
+    render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>
     )
-    expect(screen.getByRole('link', { name: 'Resolve' })).toHaveAttribute(
-      'href',
-      '/resolve?file=conflicts%2Fsample2.py',
-    )
+    await waitFor(() => expect(screen.getByText('Merge Analysis Overview')).toBeInTheDocument())
+    const initialCalls = globalThis.fetch.mock.calls.filter(([u]) => String(u).includes('/api/analysis')).length
+    expect(initialCalls).toBe(1)
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('ci:refresh-analysis'))
+    })
+
+    await waitFor(() => {
+      const calls = globalThis.fetch.mock.calls.filter(([u]) => String(u).includes('/api/analysis')).length
+      expect(calls).toBe(2)
+    })
   })
 })

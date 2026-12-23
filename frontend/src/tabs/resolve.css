@@ -17,7 +17,7 @@ body.resolve-active {
   background: var(--bg, #f8f9fb);
   color: var(--text-primary, #101828);
   overflow: hidden;
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .resolve-mono {
@@ -42,7 +42,7 @@ body.resolve-active {
   padding: 6px 12px;
   background: var(--card-bg, #ffffff);
   border-bottom: 1px solid var(--card-border, #e1e4e8);
-  font-size: 12px;
+  font-size: 13px;
   flex-shrink: 0;
 }
 
@@ -67,9 +67,8 @@ body.resolve-active {
 }
 
 .resolve-help-btn {
-  min-width: 24px;
-  padding: 2px 7px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  min-width: 28px;
+  padding: 3px 8px;
   font-weight: 600;
 }
 
@@ -88,7 +87,7 @@ body.resolve-active {
 }
 
 .resolve-shortcuts-title {
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -101,7 +100,7 @@ body.resolve-active {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .resolve-shortcuts-list > div {
@@ -124,9 +123,8 @@ body.resolve-active {
 
 .resolve-shortcuts-list kbd {
   display: inline-block;
-  padding: 0 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
+  padding: 0 5px;
+  font-size: 12px;
   color: var(--text-primary, #101828);
   background: var(--code-bg, #f6f8fa);
   border: 1px solid var(--card-border, #e1e4e8);
@@ -165,8 +163,8 @@ body.resolve-active {
 
 .resolve-search {
   width: 100%;
-  padding: 5px 8px;
-  font-size: 12px;
+  padding: 6px 8px;
+  font-size: 14px;
   border: 1px solid var(--card-border, #e1e4e8);
   border-radius: 4px;
   background: var(--code-bg, #f6f8fa);
@@ -180,8 +178,8 @@ body.resolve-active {
 
 .resolve-filter-btn {
   flex: 1;
-  padding: 3px 6px;
-  font-size: 11px;
+  padding: 4px 6px;
+  font-size: 13px;
   font-weight: 500;
   border: 1px solid var(--card-border, #e1e4e8);
   border-radius: 4px;
@@ -206,7 +204,7 @@ body.resolve-active {
 
 .resolve-list-empty {
   padding: 16px 10px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted, #667085);
   text-align: center;
 }
@@ -217,13 +215,13 @@ body.resolve-active {
   justify-content: space-between;
   gap: 6px;
   padding: 6px 10px 4px;
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary, #475467);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .resolve-file-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -261,7 +259,7 @@ body.resolve-active {
 
 .resolve-item-name {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -269,9 +267,8 @@ body.resolve-active {
 }
 
 .resolve-item-meta {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--text-muted, #667085);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .resolve-sidebar-footer {
@@ -313,9 +310,17 @@ body.resolve-active {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.resolve-file-crumb,
+.resolve-name-crumb {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .resolve-header-controls {
@@ -334,12 +339,12 @@ body.resolve-active {
 }
 
 .resolve-segmented button {
-  padding: 3px 9px;
+  padding: 4px 10px;
   border: none;
   border-right: 1px solid var(--card-border, #e1e4e8);
   background: transparent;
   color: var(--text-secondary, #475467);
-  font-size: 12px;
+  font-size: 14px;
   cursor: pointer;
 }
 
@@ -476,7 +481,7 @@ body.resolve-active {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 10px;
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 600;
   background: var(--code-bg, #f6f8fa);
   border-bottom: 1px solid var(--card-border, #e1e4e8);
@@ -512,7 +517,7 @@ body.resolve-active {
   border: none;
   background: var(--code-bg, #f6f8fa);
   color: var(--text-primary, #101828);
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -537,7 +542,7 @@ body.resolve-active {
 .resolve-code-rows {
   padding: 6px 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--text-primary, #101828);
   background: var(--code-bg, #f6f8fa);
@@ -587,7 +592,8 @@ body.resolve-active {
 .resolve-code-ln {
   text-align: right;
   padding-right: 10px;
-  font-size: 11px;
+  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 12px;
   color: var(--text-muted, #667085);
   user-select: none;
 }
@@ -608,7 +614,7 @@ body.resolve-active {
 
 .resolve-code-empty {
   padding: 12px 10px;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--text-muted, #667085);
 }
 
@@ -623,7 +629,7 @@ body.resolve-active {
   border: 1px solid var(--card-border, #e1e4e8);
   border-radius: 4px;
   background: var(--card-bg, #ffffff);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .resolve-meta-group {
@@ -634,9 +640,8 @@ body.resolve-active {
 }
 
 .resolve-verify-status {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-weight: 600;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .resolve-verify-status.ok {
@@ -661,9 +666,9 @@ body.resolve-active {
 
 /* Status labels */
 .resolve-status-tag {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 3px;
   border: 1px solid var(--card-border, #e1e4e8);
   background: var(--code-bg, #f6f8fa);
@@ -672,7 +677,8 @@ body.resolve-active {
 }
 
 .resolve-status-approved,
-.resolve-status-previewed {
+.resolve-status-previewed,
+.resolve-status-generating {
   color: var(--brand, #2563eb);
   border-color: var(--brand, #2563eb);
   background: var(--brand-soft, #eff6ff);
@@ -738,7 +744,7 @@ body.resolve-active {
   border-radius: 4px;
   background: #fffbeb;
   color: #92400e;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .resolve-findings-box ul {
@@ -788,7 +794,7 @@ body.resolve-active {
   background: var(--code-bg, #f6f8fa);
   color: var(--text-primary, #101828);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
   resize: none;
   tab-size: 2;
@@ -815,7 +821,7 @@ body.resolve-active {
   padding: 6px 0;
   background: var(--code-bg, #f6f8fa);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   flex: 1;
   min-height: 220px;
@@ -883,7 +889,7 @@ body.resolve-active {
   border: 1px solid var(--card-border, #e1e4e8);
   border-radius: 4px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-size: 13px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -892,7 +898,7 @@ body.resolve-active {
   margin: 0;
   padding: 0;
   list-style: none;
-  font-size: 11.5px;
+  font-size: 12.5px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -917,7 +923,7 @@ body.resolve-active {
   gap: 10px;
   flex-wrap: wrap;
   padding: 8px 12px;
-  font-size: 12.5px;
+  font-size: 14px;
   border-radius: 4px;
   border: 1px solid var(--card-border, #e1e4e8);
   background: var(--card-bg, #ffffff);
@@ -978,7 +984,7 @@ body.resolve-active {
   padding: 3px 8px;
   border: 1px solid var(--card-border, #e1e4e8);
   border-radius: 4px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-muted, #667085);
   background: var(--code-bg, #f6f8fa);
   white-space: nowrap;
@@ -1019,7 +1025,7 @@ body.resolve-active {
 
 .resolve-step-arrow {
   color: var(--text-muted, #667085);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .resolve-action-buttons {
@@ -1037,7 +1043,7 @@ body.resolve-active {
 }
 
 .resolve-confirm-text {
-  font-size: 12px;
+  font-size: 13px;
   color: #991b1b;
 }
 
@@ -1046,7 +1052,7 @@ body.resolve-active {
 }
 
 .resolve-reverted-note {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: #166534;
 }
@@ -1058,7 +1064,7 @@ body.resolve-active {
 /* Buttons */
 .resolve-btn {
   padding: 5px 10px;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 500;
   border-radius: 4px;
   border: 1px solid var(--card-border, #e1e4e8);
@@ -1084,8 +1090,8 @@ body.resolve-active {
 }
 
 .resolve-btn-sm {
-  padding: 3px 8px;
-  font-size: 11.5px;
+  padding: 4px 8px;
+  font-size: 13px;
 }
 
 .resolve-btn-approve {
@@ -1154,7 +1160,7 @@ body.resolve-active {
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-secondary, #475467);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 500;
   cursor: pointer;
 }
@@ -1174,12 +1180,12 @@ body.resolve-active {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  font-size: 12.5px;
+  font-size: 14px;
 }
 
 .resolve-inspector-section h3 {
   margin: 0 0 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -1199,7 +1205,7 @@ body.resolve-active {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .resolve-edge-list {
@@ -1221,7 +1227,7 @@ body.resolve-active {
 
 .resolve-inspector-footer-link a {
   color: var(--brand, #2563eb);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   text-decoration: none;
 }
@@ -1233,7 +1239,7 @@ body.resolve-active {
   border-radius: 4px;
   background: var(--code-bg, #f6f8fa);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
+  font-size: 13px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 220px;
@@ -1250,14 +1256,14 @@ body.resolve-active {
   display: flex;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   margin-bottom: 4px;
 }
 
 .resolve-raw-context summary {
   cursor: pointer;
   color: var(--brand, #2563eb);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   margin-bottom: 6px;
 }
@@ -1288,7 +1294,7 @@ body.resolve-active {
 
 .resolve-state-box h2 {
   margin: 0 0 6px;
-  font-size: 16px;
+  font-size: 22px;
 }
 
 .resolve-state-box p {
@@ -1322,7 +1328,7 @@ body.resolve-active {
 
 .resolve-state-detail {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-size: 13px;
   overflow-wrap: anywhere;
 }
 

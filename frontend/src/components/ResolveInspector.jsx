@@ -171,7 +171,7 @@ function ResolveInspector({
                 <section className="resolve-inspector-section">
                   <h3>{ctx.files?.[0] || selectedFile || 'File context'}</h3>
                   {ctx.repositorySummary && <p>{ctx.repositorySummary}</p>}
-                  <p className="resolve-muted resolve-mono">
+                  <p className="resolve-muted">
                     ≈ {ctx.estimatedTokens ?? 0} tokens · {ctx.functions?.length ?? 0} functions · {ctx.imports?.length ?? 0} imports
                   </p>
                 </section>

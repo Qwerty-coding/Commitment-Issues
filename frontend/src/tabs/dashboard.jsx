@@ -27,7 +27,6 @@ function Dashboard() {
   const [resolutions, setResolutions] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [refreshing, setRefreshing] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
@@ -81,23 +80,6 @@ function Dashboard() {
     return () => window.removeEventListener('ci:refresh-analysis', onRefreshEvent)
   }, [])
 
-  const handleRefresh = async () => {
-    setRefreshing(true)
-    setError('')
-    try {
-      await fetchJson(`${API_BASE}/api/analysis/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repositoryRoot: '.', file: '' }),
-      })
-      setReloadKey((k) => k + 1)
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
   const overview = useMemo(() => {
     const latestByRegion = pickLatestByRegion(resolutions)
     const fileRows = []
@@ -107,8 +89,6 @@ function Dashboard() {
       const file = fileAnalysis?.file || ''
       const regions = Array.isArray(fileAnalysis?.conflictRegions) ? fileAnalysis.conflictRegions : []
       const collisions = Array.isArray(fileAnalysis?.smartDiff?.collisions) ? fileAnalysis.smartDiff.collisions : []
-      const oursCount = fileAnalysis?.smartDiff?.our_changes?.length ?? 0
-      const theirsCount = fileAnalysis?.smartDiff?.their_changes?.length ?? 0
 
       let entries = []
       if (regions.length > 0) {
@@ -130,24 +110,33 @@ function Dashboard() {
           return {
             key: `${file}|region_${region.index}`,
             file,
+            regionId,
+            collisionKey: '',
             name: getConflictDisplayName(item, analysis),
             line: region.startLine || 0,
             status: res?.status || 'open',
             validationStatus: res?.validationStatus || 'not_run',
+            resolveHref: `/resolve?file=${encodeURIComponent(file)}&region=${encodeURIComponent(regionId)}`,
           }
         })
       } else if (collisions.length > 0) {
         entries = collisions.map((col, idx) => {
+          const collisionKey = col.identity || col.name || ''
           const matchedRes =
             resolutions.find((r) => r.file === file && col.identity && r.collisionKey === col.identity) ||
             null
           return {
             key: `${file}|col_${col.name || idx}_${col.line || idx}`,
             file,
+            regionId: '',
+            collisionKey,
             name: col.name || `Conflict ${idx + 1}`,
             line: col.line || 0,
             status: matchedRes?.status || 'open',
             validationStatus: matchedRes?.validationStatus || 'not_run',
+            resolveHref: collisionKey
+              ? `/resolve?file=${encodeURIComponent(file)}&collision=${encodeURIComponent(collisionKey)}`
+              : `/resolve?file=${encodeURIComponent(file)}`,
           }
         })
       }
@@ -165,8 +154,6 @@ function Dashboard() {
         file,
         total: entries.length,
         applied: appliedCount,
-        oursCount,
-        theirsCount,
         status: fileStatus,
       })
       conflictItems.push(...entries)
@@ -216,6 +203,9 @@ function Dashboard() {
     )
   }
 
+  const fileWord = analysis.length === 1 ? 'file' : 'files'
+  const conflictWord = overview.totalConflicts === 1 ? 'conflict' : 'conflicts'
+
   return (
     <div className="dashboard-page">
       <div className="overview-shell">
@@ -223,26 +213,17 @@ function Dashboard() {
           <div className="overview-heading">
             <h1>Merge Analysis Overview</h1>
             <p className="overview-repo-line">
-              <span className="overview-mono">{repoName || 'Repository'}</span>
+              <span>{repoName || 'Repository'}</span>
               <span className="overview-muted"> · </span>
-              <span className="overview-mono">{currentBranch || 'unknown'}</span>
+              <span>{currentBranch || 'unknown'}</span>
               {incomingBranch && incomingBranch !== 'unknown' && (
                 <>
                   <span className="overview-muted"> → </span>
-                  <span className="overview-mono">{incomingBranch}</span>
+                  <span>{incomingBranch}</span>
                 </>
               )}
             </p>
           </div>
-
-          <button
-            type="button"
-            className="overview-btn"
-            onClick={handleRefresh}
-            disabled={refreshing}
-          >
-            {refreshing ? 'Refreshing…' : 'Refresh Analysis'}
-          </button>
         </header>
 
         {analysis.length === 0 ? (
@@ -255,32 +236,15 @@ function Dashboard() {
           </section>
         ) : (
           <>
-            <section className="overview-kpi-grid" aria-label="Merge summary">
-              <div className="overview-kpi">
-                <div className="overview-kpi-label">Conflicted files</div>
-                <div className="overview-kpi-value">{analysis.length}</div>
-              </div>
-              <div className="overview-kpi">
-                <div className="overview-kpi-label">Conflict regions</div>
-                <div className="overview-kpi-value">{overview.totalConflicts}</div>
-              </div>
-              <div className="overview-kpi">
-                <div className="overview-kpi-label">Open</div>
-                <div className="overview-kpi-value">{overview.openTotal}</div>
-              </div>
-              <div className="overview-kpi">
-                <div className="overview-kpi-label">Applied</div>
-                <div className="overview-kpi-value">
-                  {overview.appliedTotal} / {overview.totalConflicts}
-                </div>
-              </div>
-            </section>
+            <p className="overview-summary-line" aria-label="Merge summary">
+              {analysis.length} {fileWord} · {overview.totalConflicts} {conflictWord} · {overview.appliedTotal} applied
+            </p>
 
             <div className="overview-grid">
               <section className="overview-panel" aria-label="Conflicted files">
                 <div className="overview-panel-header">
-                  <span>Conflicted files</span>
-                  <span className="overview-muted overview-mono">{overview.fileRows.length} files</span>
+                  <h2>Conflicted files</h2>
+                  <span className="overview-panel-count">{overview.fileRows.length} {overview.fileRows.length === 1 ? 'file' : 'files'}</span>
                 </div>
                 <div className="overview-table-wrap">
                   <table className="overview-table">
@@ -288,7 +252,6 @@ function Dashboard() {
                       <tr>
                         <th>File</th>
                         <th>Applied</th>
-                        <th title="AST changes on ours / theirs">Ours / Theirs</th>
                         <th>Status</th>
                         <th className="overview-col-action">Action</th>
                       </tr>
@@ -299,11 +262,8 @@ function Dashboard() {
                           <td className="overview-mono overview-file-cell" title={row.file}>
                             {row.file}
                           </td>
-                          <td className="overview-mono">
+                          <td>
                             {row.applied} / {row.total}
-                          </td>
-                          <td className="overview-mono overview-muted">
-                            {row.oursCount} / {row.theirsCount}
                           </td>
                           <td>
                             <span className={`overview-status overview-status-${row.status}`}>
@@ -315,7 +275,7 @@ function Dashboard() {
                               to={`/resolve?file=${encodeURIComponent(row.file)}`}
                               className="overview-link-btn"
                             >
-                              Open
+                              View
                             </Link>
                           </td>
                         </tr>
@@ -327,8 +287,8 @@ function Dashboard() {
 
               <section className="overview-panel" aria-label="Conflicts list">
                 <div className="overview-panel-header">
-                  <span>{overview.openItems.length > 0 ? 'Open conflicts' : 'All conflicts'}</span>
-                  <span className="overview-muted overview-mono">
+                  <h2>{overview.openItems.length > 0 ? 'Open conflicts' : 'All conflicts'}</h2>
+                  <span className="overview-panel-count">
                     {overview.openItems.length > 0
                       ? `${overview.openItems.length} open`
                       : `${overview.conflictItems.length} total`}
@@ -341,19 +301,18 @@ function Dashboard() {
                         <div className="overview-conflict-name overview-mono" title={item.name}>
                           {item.name}
                         </div>
-                        <div className="overview-conflict-sub overview-mono">
-                          {item.file}
+                        <div className="overview-conflict-sub">
+                          <span className="overview-mono" title={item.file}>{item.file}</span>
                           {item.line ? ` · Line ${item.line}` : ''}
                         </div>
                       </div>
                       <div className="overview-conflict-actions">
-                        <span className={`overview-status overview-status-${item.status}`}>
-                          {item.status === 'open' ? 'Open' : statusLabel(item.status)}
-                        </span>
-                        <Link
-                          to={`/resolve?file=${encodeURIComponent(item.file)}`}
-                          className="overview-link-btn"
-                        >
+                        {item.status !== 'open' && (
+                          <span className={`overview-status overview-status-${item.status}`}>
+                            {statusLabel(item.status)}
+                          </span>
+                        )}
+                        <Link to={item.resolveHref} className="overview-link-btn">
                           Resolve
                         </Link>
                       </div>
