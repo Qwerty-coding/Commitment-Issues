@@ -178,7 +178,8 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 	if !ensureRepoAllowed(w, run, absRepo) {
 		return
 	}
-	if _, err := safeguard.VerifyFilePath(absRepo, req.File); err != nil {
+	absPath, err := safeguard.VerifyFilePath(absRepo, req.File)
+	if err != nil {
 		writeResolutionError(w, err)
 		return
 	}
@@ -192,10 +193,36 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		return
 	}
 
-	// If linked to an existing suggestion that already has a resolution, return it
+	// If linked to an existing suggestion that already has a non-reverted
+	// resolution, return it. When the latest resolution is reverted, create a
+	// fresh unapproved proposal starting back at Preview.
+	var priorReverted *resolutions.Resolution
 	if req.SuggestionID != "" {
-		if res, ok := run.FindResolutionBySuggestion(req.SuggestionID); ok {
-			writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: res})
+		if existing, ok := run.FindResolutionBySuggestion(req.SuggestionID); ok {
+			if existing.Status != resolutions.StatusReverted {
+				writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: existing})
+				return
+			}
+			cp := existing
+			priorReverted = &cp
+		}
+	}
+
+	if priorReverted != nil {
+		if req.RegionID == "" {
+			req.RegionID = priorReverted.RegionID
+		}
+		if req.CollisionKey == "" {
+			req.CollisionKey = priorReverted.CollisionKey
+		}
+		if req.Revision <= 0 {
+			req.Revision = priorReverted.Revision
+		}
+		if req.Replacement == "" {
+			req.Replacement = priorReverted.Replacement
+		}
+		if _, wtErr := safeguard.VerifyWorkingTree(absPath, analysis, req.RegionID); wtErr != nil {
+			writeResolutionError(w, wtErr)
 			return
 		}
 	}
@@ -215,6 +242,11 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		initStatus = resolutions.StatusManualReview
 	}
 
+	createdAt := time.Now().UTC()
+	if priorReverted != nil && !createdAt.After(priorReverted.CreatedAt) {
+		createdAt = priorReverted.CreatedAt.Add(time.Nanosecond)
+	}
+
 	res := resolutions.Resolution{
 		ID:               resolutions.NewID(),
 		SuggestionID:     req.SuggestionID,
@@ -230,7 +262,7 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		Status:           initStatus,
 		ApprovalStatus:   resolutions.ApprovalNone,
 		ValidationStatus: resolutions.ValidationNotRun,
-		CreatedAt:        time.Now().UTC(),
+		CreatedAt:        createdAt,
 	}
 
 	for _, reg := range analysis.ConflictRegions {
@@ -245,6 +277,13 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 	}
 
 	res = run.SaveResolution(res)
+
+	if priorReverted != nil && res.CollisionKey != "" {
+		if sug, ok := run.FindSuggestion(absRepo, req.File, res.CollisionKey); ok && sug.ID == res.SuggestionID {
+			sug.ResolutionID = res.ID
+			run.SaveSuggestion(absRepo, sug)
+		}
+	}
 
 	run.RecordResolutionEvent(resolutions.ResolutionEvent{
 		ResolutionID:   res.ID,
@@ -325,6 +364,10 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 	// Check status.
 	if res.Status == resolutions.StatusApplied {
 		writeResolutionError(w, &safeguard.SafeError{Code: resolutions.CodeAlreadyApplied, Message: "resolution is already applied"})
+		return
+	}
+	if res.Status == resolutions.StatusReverted {
+		writeResolutionError(w, &safeguard.SafeError{Code: resolutions.CodeAlreadyApplied, Message: "resolution was already applied and reverted; resolve again to create a fresh proposal"})
 		return
 	}
 	if res.Status == resolutions.StatusStale {
@@ -503,6 +546,13 @@ func handleApprove(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 		writeResolutionError(w, &safeguard.SafeError{
 			Code:    resolutions.CodeAlreadyApplied,
 			Message: fmt.Sprintf("resolution %s is already applied", res.ID),
+		})
+		return
+	}
+	if res.Status == resolutions.StatusReverted {
+		writeResolutionError(w, &safeguard.SafeError{
+			Code:    resolutions.CodeAlreadyApplied,
+			Message: fmt.Sprintf("resolution %s was already applied and reverted; resolve again to create a fresh proposal", res.ID),
 		})
 		return
 	}
@@ -685,7 +735,7 @@ func handleRevert(w http.ResponseWriter, r *http.Request, run *runstate.Run, res
 		return
 	}
 
-	res, rollbackErr := apply.Rollback(r.Context(), run, apply.RollbackRequest{
+	rollbackResult, rollbackErr := apply.RollbackWithDetails(r.Context(), run, apply.RollbackRequest{
 		ResolutionID:   resID,
 		RepositoryRoot: req.RepositoryRoot,
 		File:           req.File,
@@ -695,7 +745,21 @@ func handleRevert(w http.ResponseWriter, r *http.Request, run *runstate.Run, res
 		writeResolutionError(w, rollbackErr)
 		return
 	}
-	writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: res})
+	warning := ""
+	if !rollbackResult.AnalysisReanchored {
+		warning = "File was restored on disk, but the stored analysis could not be re-anchored automatically. Refresh analysis before resolving again."
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Success            bool                   `json:"success"`
+		Data               resolutions.Resolution `json:"data"`
+		AnalysisReanchored bool                   `json:"analysisReanchored"`
+		Warning            string                 `json:"warning,omitempty"`
+	}{
+		Success:            true,
+		Data:               rollbackResult.Resolution,
+		AnalysisReanchored: rollbackResult.AnalysisReanchored,
+		Warning:            warning,
+	})
 }
 
 // handleAnalysisRefresh re-scans a repository/file pair and regenerates the

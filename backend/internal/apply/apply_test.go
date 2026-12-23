@@ -1003,3 +1003,97 @@ func TestApply_ValidationZeroCommandsNotRun(t *testing.T) {
 	}
 }
 
+func TestRollbackWithDetails_ReanchorsAndPreservesSiblingApprovalAndEdit(t *testing.T) {
+	content := "// top\n<<<<<<< ours\nfn0_ours();\n=======\nfn0_theirs();\n>>>>>>> theirs\n// mid\n<<<<<<< ours\nfn1_ours();\n=======\nfn1_theirs();\n>>>>>>> theirs\n// end\n"
+	repo, analysis := createTestRepoWithConflict(t, "file.js", content)
+	run := runstate.NewRun()
+	run.RegisterAnalysis(repo, analysis)
+
+	res0 := resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   "sug-0",
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "file.js",
+		Revision:       1,
+		RegionID:       "0",
+		Base:           analysis.ConflictRegions[0].Base,
+		Ours:           analysis.ConflictRegions[0].Ours,
+		Theirs:         analysis.ConflictRegions[0].Theirs,
+		Replacement:    "fn0_merged();",
+		Status:         resolutions.StatusApproved,
+		ApprovalStatus: resolutions.ApprovalApproved,
+		ApprovedAt:     time.Now().UTC(),
+		CreatedAt:      time.Now().UTC(),
+	}
+	approvedAt := time.Now().UTC()
+	res1 := resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   "sug-1",
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "file.js",
+		Revision:       1,
+		RegionID:       "1",
+		Base:           analysis.ConflictRegions[1].Base,
+		Ours:           analysis.ConflictRegions[1].Ours,
+		Theirs:         analysis.ConflictRegions[1].Theirs,
+		Replacement:    "fn1_custom_edit();",
+		Status:         resolutions.StatusApproved,
+		ApprovalStatus: resolutions.ApprovalApproved,
+		ApprovedAt:     approvedAt,
+		CreatedAt:      time.Now().UTC().Add(time.Millisecond),
+	}
+	run.SaveResolution(res0)
+	run.SaveResolution(res1)
+
+	if _, err := Apply(context.Background(), run, analysis, ApplyRequest{
+		ResolutionID:       res0.ID,
+		RepositoryRoot:     repo,
+		File:               "file.js",
+		SuggestionRevision: 1,
+	}, nil); err != nil {
+		t.Fatalf("apply res0 failed: %v", err)
+	}
+
+	rbRes, err := RollbackWithDetails(context.Background(), run, RollbackRequest{
+		ResolutionID:   res0.ID,
+		RepositoryRoot: repo,
+		File:           "file.js",
+	})
+	if err != nil {
+		t.Fatalf("rollback failed: %v", err)
+	}
+	if !rbRes.AnalysisReanchored {
+		t.Fatalf("expected AnalysisReanchored=true")
+	}
+	if rbRes.Resolution.Status != resolutions.StatusReverted {
+		t.Errorf("expected StatusReverted, got %s", rbRes.Resolution.Status)
+	}
+	if rbRes.Resolution.ApprovalStatus != resolutions.ApprovalExpired || !rbRes.Resolution.ApprovedAt.IsZero() {
+		t.Errorf("expected reverted approval expired & cleared, got %s / %v", rbRes.Resolution.ApprovalStatus, rbRes.Resolution.ApprovedAt)
+	}
+	if rbRes.Resolution.RegionID != "0" {
+		t.Errorf("expected reverted regionID 0, got %s", rbRes.Resolution.RegionID)
+	}
+
+	updatedAnalysis, ok := run.GetAnalysis(repo, "file.js")
+	if !ok {
+		t.Fatal("missing analysis after rollback")
+	}
+	if updatedAnalysis.ContentHash != fileutil.HashContent([]byte(content)) {
+		t.Errorf("analysis hash not restored after rollback")
+	}
+	if len(updatedAnalysis.ConflictRegions) != 2 {
+		t.Errorf("expected 2 conflict regions after rollback, got %d", len(updatedAnalysis.ConflictRegions))
+	}
+
+	sibling, _ := run.GetResolution(res1.ID)
+	if sibling.RegionID != "1" {
+		t.Errorf("expected sibling remapped back to region 1, got %s", sibling.RegionID)
+	}
+	if sibling.ApprovalStatus != resolutions.ApprovalApproved || sibling.Replacement != "fn1_custom_edit();" {
+		t.Errorf("sibling approval/edit lost: status=%s approval=%s replacement=%q", sibling.Status, sibling.ApprovalStatus, sibling.Replacement)
+	}
+}
+

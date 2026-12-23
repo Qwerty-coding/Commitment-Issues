@@ -135,3 +135,60 @@ func TestReanchorAnalysis_AmbiguousFails(t *testing.T) {
 		t.Fatalf("ambiguous mapping must not be trusted (OK should be false)")
 	}
 }
+
+func TestReanchorAfterRollback_MultiAndSingleRegion(t *testing.T) {
+	// Multi-region: apply region 0, then roll it back.
+	full := buildAnalysis(t, threeRegionFile)
+	appliedRegion := full.ConflictRegions[0]
+
+	lines := strings.Split(strings.TrimSuffix(threeRegionFile, "\n"), "\n")
+	merged := append([]string{}, lines[:appliedRegion.StartLine-1]...)
+	merged = append(merged, "\treturn 1 + 2")
+	merged = append(merged, lines[appliedRegion.EndLine:]...)
+	afterApply := []byte(strings.Join(merged, "\n") + "\n")
+
+	postApply := ReanchorAnalysis(full, afterApply)
+	if !postApply.OK {
+		t.Fatalf("expected apply re-anchor to succeed")
+	}
+	rb := ReanchorAfterRollback(postApply.Analysis, []byte(threeRegionFile), appliedRegion)
+	if !rb.OK {
+		t.Fatalf("expected rollback re-anchor to succeed")
+	}
+	if len(rb.Analysis.ConflictRegions) != 3 {
+		t.Fatalf("expected 3 restored regions, got %d", len(rb.Analysis.ConflictRegions))
+	}
+	if rb.RestoredRegionID != "0" {
+		t.Errorf("expected restoredRegionID 0, got %q", rb.RestoredRegionID)
+	}
+	if got := rb.MappedRegionIDs["0"]; got != "1" {
+		t.Errorf("expected post-apply region 0 to remap to 1, got %q", got)
+	}
+	if got := rb.MappedRegionIDs["1"]; got != "2" {
+		t.Errorf("expected post-apply region 1 to remap to 2, got %q", got)
+	}
+	if rb.Analysis.ContentHash != fileutil.HashContent([]byte(threeRegionFile)) {
+		t.Errorf("expected restored content hash to match original file")
+	}
+
+	// Single-region: after apply 0 regions remain; rollback restores index 0.
+	single := "a\n<<<<<<< HEAD\n1\n=======\n2\n>>>>>>> f\n"
+	singlePrev := buildAnalysis(t, single)
+	singleRestored := singlePrev.ConflictRegions[0]
+	emptyAnalysis := FileAnalysis{File: "f.go", ContentHash: "after-apply", ConflictRegions: nil, RegionContextHashes: map[string]string{}}
+	singleRB := ReanchorAfterRollback(emptyAnalysis, []byte(single), singleRestored)
+	if !singleRB.OK || singleRB.RestoredRegionID != "0" || len(singleRB.Analysis.ConflictRegions) != 1 {
+		t.Fatalf("unexpected single-region rollback re-anchor: %+v", singleRB)
+	}
+
+	// Duplicate restored signature must be rejected (OK=false).
+	dup := "a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> f\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> f\n"
+	dupPrev := buildAnalysis(t, dup)
+	dupRB := ReanchorAfterRollback(FileAnalysis{
+		File:            "f.go",
+		ConflictRegions: dupPrev.ConflictRegions[:1],
+	}, []byte(dup), dupPrev.ConflictRegions[0])
+	if dupRB.OK {
+		t.Fatalf("expected ambiguous duplicate rollback re-anchor to fail")
+	}
+}

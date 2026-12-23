@@ -371,21 +371,140 @@ describe('Suggestions / Resolve Workspace', () => {
     })
   })
 
-  it('disables Preview Diff button when resolution is reverted', async () => {
-    const revertedRes = { id: 'res-1', status: 'reverted', approvalStatus: 'approved', validationStatus: 'passed' }
+  it('renders reverted conflict with reset steps, Previous proposal label, and Resolve again flow', async () => {
+    const sugWithCode = [
+      {
+        ...mockSuggestions[0],
+        resolution: {
+          ...mockSuggestions[0].resolution,
+          suggested_code: 'function calculate(x) { return x; }',
+        },
+      },
+    ]
+    const revertedRes = {
+      id: 'res-1',
+      suggestionId: 'sug-1',
+      regionId: '0',
+      status: 'reverted',
+      approvalStatus: 'approved',
+      validationStatus: 'not_run',
+      replacement: 'function calculate(x) { return x; }',
+    }
+    const freshRes = {
+      id: 'res-2',
+      suggestionId: 'sug-1',
+      regionId: '0',
+      status: 'proposed',
+      approvalStatus: 'none',
+      validationStatus: 'not_run',
+      replacement: 'function calculate(x) { return x; }',
+      previewDiff: '',
+    }
+
+    let created = false
+    globalThis.fetch = vi.fn((url, init) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: sugWithCode, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.endsWith('/api/resolutions') && init?.method === 'POST') {
+        created = true
+        return Promise.resolve({
+          ok: true,
+          status: 201,
+          json: async () => ({ success: true, data: freshRes }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions/res-2/preview')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: { ...freshRes, status: 'previewed', previewDiff: '@@ -1 +1 @@\n-old\n+new' },
+          }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: [created ? freshRes : revertedRes] }),
+        })
+      }
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    const { container } = render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    const resolveAgainBtn = await screen.findByRole('button', { name: /Resolve again/i })
+    expect(screen.getAllByText('Reverted').length).toBeGreaterThan(0)
+    expect(screen.getByText(/Result — Previous proposal, not on disk/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Preview Diff/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Explicitly Approve/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Apply Patch/i })).not.toBeInTheDocument()
+
+    // All 4 steps must be reset (upcoming) after revert.
+    const steps = container.querySelectorAll('.resolve-step')
+    expect(steps).toHaveLength(4)
+    steps.forEach((step) => expect(step.className).toContain('step-upcoming'))
+
+    fireEvent.click(resolveAgainBtn)
+
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/api/resolutions'),
+        expect.objectContaining({ method: 'POST' })
+      )
+    })
+
+    // Fresh proposal starts at Preview with no approval.
+    expect(await screen.findByRole('button', { name: /Preview Diff/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: /Resolve again/i })).not.toBeInTheDocument()
+    expect(container.querySelector('.resolve-step')?.className).toContain('step-active')
+  })
+
+  it('warns before refreshing analysis when another conflict in the same file has approval', async () => {
+    const twoSameFile = [
+      {
+        ...mockSuggestions[0],
+        id: 'sug-1',
+        resolutionId: 'res-1',
+        collision: { name: 'firstFn', kind: 'Function', line: 10 },
+      },
+      {
+        ...mockSuggestions[0],
+        id: 'sug-2',
+        collisionKey: 'secondFn-Function',
+        resolutionId: 'res-2',
+        collision: { name: 'secondFn', kind: 'Function', line: 40 },
+      },
+    ]
+    const staleRes = { id: 'res-1', status: 'stale', approvalStatus: 'expired', validationStatus: 'not_run' }
+    const approvedSibling = { id: 'res-2', status: 'approved', approvalStatus: 'approved', validationStatus: 'not_run' }
+
     globalThis.fetch = vi.fn((url) => {
       const urlStr = String(url)
       if (urlStr.includes('/api/suggestions')) {
         return Promise.resolve({
           ok: true,
-          json: async () => ({ success: true, data: mockSuggestions, meta: { total: 1, failed: 0 } }),
+          json: async () => ({ success: true, data: twoSameFile, meta: { total: 2, failed: 0 } }),
         })
       }
       if (urlStr.includes('/api/resolutions')) {
-        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [revertedRes] }) })
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [staleRes, approvedSibling] }) })
       }
-      if (urlStr.includes('/api/analysis')) {
-        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      if (urlStr.includes('/api/analysis/refresh')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, message: 'refreshed' }) })
       }
       return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
     })
@@ -396,8 +515,24 @@ describe('Suggestions / Resolve Workspace', () => {
       </MemoryRouter>
     )
 
-    const previewBtn = await screen.findByRole('button', { name: /Preview Diff/i })
-    expect(previewBtn).toBeDisabled()
+    fireEvent.click(await screen.findByRole('button', { name: /^Refresh Analysis$/i }))
+    expect(await screen.findByText(/secondFn \(approved\)/i)).toBeInTheDocument()
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/analysis/refresh'),
+      expect.anything()
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByText(/Refresh Analysis Anyway/i)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /^Refresh Analysis$/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /Refresh Analysis Anyway/i }))
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/api/analysis/refresh'),
+        expect.objectContaining({ method: 'POST' })
+      )
+    })
   })
 
   it('keeps edited replacement code visible after Preview Edited Patch', async () => {

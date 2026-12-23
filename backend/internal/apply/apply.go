@@ -28,6 +28,7 @@ import (
 
 	promptcontext "CommitIssues/internal/context"
 	"CommitIssues/internal/fileutil"
+	"CommitIssues/internal/git"
 	"CommitIssues/internal/patch"
 	"CommitIssues/internal/resolutions"
 	"CommitIssues/internal/runstate"
@@ -510,6 +511,16 @@ type RollbackRequest struct {
 	PostApplyHash string
 }
 
+// RollbackResult is the combined outcome of RollbackWithDetails.
+type RollbackResult struct {
+	// Resolution is the updated reverted resolution record.
+	Resolution resolutions.Resolution
+	// AnalysisReanchored is true when the stored file analysis was updated
+	// in place after rollback without disturbing other conflicts' approvals
+	// or edits.
+	AnalysisReanchored bool
+}
+
 // Rollback restores the exact pre-apply file content for an applied resolution.
 // It refuses to overwrite unrelated user edits (current file must match
 // PostApplyHash). It never uses `git reset --hard`.
@@ -518,9 +529,22 @@ func Rollback(
 	run *runstate.Run,
 	req RollbackRequest,
 ) (resolutions.Resolution, error) {
+	result, err := RollbackWithDetails(ctx, run, req)
+	return result.Resolution, err
+}
+
+// RollbackWithDetails restores the exact pre-apply file content for an applied
+// resolution, expires its old approval, and re-anchors the stored analysis in
+// place when safe so other conflicts in the same file retain their approvals
+// and edits.
+func RollbackWithDetails(
+	ctx context.Context,
+	run *runstate.Run,
+	req RollbackRequest,
+) (RollbackResult, error) {
 	// ── Step 1: acquire per-resolution in-flight lock ─────────────────────
 	if !run.TryBeginResolutionRevert(req.ResolutionID) {
-		return resolutions.Resolution{}, &safeguard.SafeError{
+		return RollbackResult{}, &safeguard.SafeError{
 			Code:    resolutions.CodeApplyInProgress,
 			Message: fmt.Sprintf("an apply or rollback is already in progress for resolution %s", req.ResolutionID),
 		}
@@ -530,13 +554,13 @@ func Rollback(
 	// Load resolution.
 	res, ok := run.GetResolution(req.ResolutionID)
 	if !ok {
-		return resolutions.Resolution{}, &safeguard.SafeError{
+		return RollbackResult{}, &safeguard.SafeError{
 			Code:    resolutions.CodeResolutionNotFound,
 			Message: fmt.Sprintf("resolution %s not found", req.ResolutionID),
 		}
 	}
 	if err := resolutions.ValidateTransition(res.Status, resolutions.StatusReverted); err != nil {
-		return resolutions.Resolution{}, &safeguard.SafeError{
+		return RollbackResult{}, &safeguard.SafeError{
 			Code:    resolutions.CodeRollbackFailure,
 			Message: fmt.Sprintf("resolution %s is not in a rollbackable state (status=%s): %v", res.ID, res.Status, err),
 		}
@@ -545,20 +569,20 @@ func Rollback(
 	// Validate repository and path.
 	absRepo, err := safeguard.VerifyRepository(req.RepositoryRoot)
 	if err != nil {
-		return resolutions.Resolution{}, err
+		return RollbackResult{}, err
 	}
 	if err := safeguard.VerifyRepositoryIdentity(res.Repository, absRepo); err != nil {
-		return resolutions.Resolution{}, err
+		return RollbackResult{}, err
 	}
 	if filepath.ToSlash(req.File) != filepath.ToSlash(res.File) {
-		return resolutions.Resolution{}, &safeguard.SafeError{
+		return RollbackResult{}, &safeguard.SafeError{
 			Code:    resolutions.CodePathEscape,
 			Message: fmt.Sprintf("request file %q does not match resolution file %q", req.File, res.File),
 		}
 	}
 	absPath, err := safeguard.VerifyFilePath(absRepo, req.File)
 	if err != nil {
-		return resolutions.Resolution{}, err
+		return RollbackResult{}, err
 	}
 
 	postApplyHash := req.PostApplyHash
@@ -573,7 +597,7 @@ func Rollback(
 		preApplyContent = []byte(res.PreApplyContent)
 	}
 	if len(preApplyContent) == 0 {
-		return resolutions.Resolution{}, &safeguard.SafeError{
+		return RollbackResult{}, &safeguard.SafeError{
 			Code:    resolutions.CodeRollbackFailure,
 			Message: "pre-apply content not available for rollback",
 		}
@@ -584,13 +608,13 @@ func Rollback(
 	if postApplyHash != "" {
 		currentHash, hashErr := fileutil.HashFile(absPath)
 		if hashErr != nil {
-			return resolutions.Resolution{}, &safeguard.SafeError{
+			return RollbackResult{}, &safeguard.SafeError{
 				Code:    resolutions.CodeRollbackFailure,
 				Message: fmt.Sprintf("cannot read current file for rollback verification: %v", hashErr),
 			}
 		}
 		if currentHash != postApplyHash {
-			return resolutions.Resolution{}, &safeguard.SafeError{
+			return RollbackResult{}, &safeguard.SafeError{
 				Code: resolutions.CodeRollbackFailure,
 				Message: fmt.Sprintf("file %s was modified after apply (expected post-apply hash %s, got %s); rollback refused to avoid overwriting unrelated changes",
 					req.File, postApplyHash, currentHash),
@@ -633,16 +657,30 @@ func Rollback(
 		res.ErrorCode = string(resolutions.CodeRollbackFailure)
 		res.ErrorMessage = fmt.Sprintf("atomic rollback write failed: %v", err)
 		res = run.SaveResolution(res)
-		return res, &safeguard.SafeError{
+		return RollbackResult{Resolution: res}, &safeguard.SafeError{
 			Code:    resolutions.CodeRollbackFailure,
 			Message: fmt.Sprintf("rollback write failed: %v", err),
 		}
 	}
 
-	// Update resolution.
+	// Re-anchor the stored analysis back to the restored file when possible so
+	// other conflicts in the same file keep their approvals and edits intact.
+	reanchored, restoredRegionID, restoredHash := reanchorAfterRollback(run, absRepo, req.File, preApplyContent, res)
+
+	// Update resolution and expire its prior approval so a reverted record can
+	// never be re-applied without going through a fresh proposal, preview, and
+	// approval.
 	now := time.Now().UTC()
 	res.Status = resolutions.StatusReverted
+	res.ApprovalStatus = resolutions.ApprovalExpired
+	res.ApprovedAt = time.Time{}
 	res.RevertedAt = now
+	if reanchored && restoredRegionID != "" {
+		res.RegionID = restoredRegionID
+	}
+	if reanchored && restoredHash != "" {
+		res.ContentHash = restoredHash
+	}
 	res = run.SaveResolution(res)
 
 	run.RecordResolutionEvent(resolutions.ResolutionEvent{
@@ -656,5 +694,64 @@ func Rollback(
 		NewStatus:      resolutions.StatusReverted,
 	})
 
-	return res, nil
+	return RollbackResult{
+		Resolution:         res,
+		AnalysisReanchored: reanchored,
+	}, nil
+}
+
+func reanchorAfterRollback(
+	run *runstate.Run,
+	repoRoot, file string,
+	restoredContent []byte,
+	reverted resolutions.Resolution,
+) (bool, string, string) {
+	prev, ok := run.GetAnalysis(repoRoot, file)
+	if !ok {
+		prev, ok = run.FindAnalysis(file)
+	}
+	if !ok {
+		return false, "", ""
+	}
+
+	result := promptcontext.ReanchorAfterRollback(prev, restoredContent, git.ConflictRegion{
+		Base:   reverted.Base,
+		Ours:   reverted.Ours,
+		Theirs: reverted.Theirs,
+	})
+	if !result.OK {
+		return false, "", ""
+	}
+
+	run.RegisterAnalysis(repoRoot, result.Analysis)
+
+	for _, other := range run.ResolutionsFor(repoRoot, file) {
+		if other.ID == "" || other.ID == reverted.ID {
+			continue
+		}
+		switch other.Status {
+		case resolutions.StatusProposed, resolutions.StatusPreviewed, resolutions.StatusApproved:
+			newID, ok := result.MappedRegionIDs[other.RegionID]
+			if !ok {
+				continue
+			}
+			other.RegionID = newID
+			other.ContentHash = result.Analysis.ContentHash
+			if result.Analysis.RegionContextHashes != nil {
+				other.ContextHash = result.Analysis.RegionContextHashes[newID]
+			}
+			for _, reg := range result.Analysis.ConflictRegions {
+				if fmt.Sprintf("%d", reg.Index) == newID {
+					other.StartLine = reg.StartLine
+					other.EndLine = reg.EndLine
+					other.Base = reg.Base
+					other.Ours = reg.Ours
+					other.Theirs = reg.Theirs
+					break
+				}
+			}
+			run.SaveResolution(other)
+		}
+	}
+	return true, result.RestoredRegionID, result.Analysis.ContentHash
 }

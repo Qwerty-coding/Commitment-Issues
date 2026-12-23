@@ -78,10 +78,11 @@ function Resolve({
   const [selectedKey, setSelectedKey] = useState('')
 
   // Per-resolution action & draft state:
-  // { [resId]: { inFlight, error, diffOpen, confirmRevert, confirmApply,
-  //              editing, draft, undoStack, editedAfterApproval, scoreCleared,
-  //              validationDetails, validationOpen } }
+  // { [resId]: { inFlight, error, warning, analysisOutdated, diffOpen,
+  //              confirmRevert, confirmApply, editing, draft, undoStack,
+  //              editedAfterApproval, scoreCleared, validationDetails, validationOpen } }
   const [actionState, setActionState] = useState({})
+  const [pendingRefresh, setPendingRefresh] = useState(null)
 
   // Lock page scrolling while Resolve is active so only inner panels scroll.
   useEffect(() => {
@@ -172,11 +173,29 @@ function Resolve({
         if (controller.signal.aborted) return
 
         const nextResMap = {}
+        const newestBySuggestion = {}
         if (resResult.status === 'fulfilled' && Array.isArray(resResult.value?.data)) {
           resResult.value.data.forEach((r) => {
-            if (r?.id) nextResMap[r.id] = r
+            if (!r?.id) return
+            nextResMap[r.id] = r
+            if (r.suggestionId) {
+              const prev = newestBySuggestion[r.suggestionId]
+              const rTime = r.createdAt ? Date.parse(r.createdAt) : 0
+              const pTime = prev?.createdAt ? Date.parse(prev.createdAt) : 0
+              if (!prev || rTime > pTime || (rTime === pTime && r.id > prev.id)) {
+                newestBySuggestion[r.suggestionId] = r
+              }
+            }
           })
         }
+
+        const normalizedItems = items.map((it) => {
+          const newest = it?.id ? newestBySuggestion[it.id] : null
+          if (newest && newest.id && newest.id !== it.resolutionId) {
+            return { ...it, resolutionId: newest.id }
+          }
+          return it
+        })
 
         let nextAnalysisList = []
         if (analysisResult.status === 'fulfilled' && analysisResult.value?.data) {
@@ -184,9 +203,9 @@ function Resolve({
           nextAnalysisList = Array.isArray(raw) ? raw : [raw]
         }
 
-        const merged = mergeConflictsWithSuggestions(items, nextAnalysisList, fileFilter)
+        const merged = mergeConflictsWithSuggestions(normalizedItems, nextAnalysisList, fileFilter)
 
-        setSuggestions(items)
+        setSuggestions(normalizedItems)
         setResolutionsMap(nextResMap)
         setAnalysisList(nextAnalysisList)
         setMeta(payload.meta || null)
@@ -430,7 +449,73 @@ function Resolve({
         throw new Error(payload?.error?.message || payload?.error?.code || 'Revert failed')
       }
       setResolutionsMap((prev) => ({ ...prev, [resId]: payload.data }))
-      setItemAction(resId, { inFlight: null, confirmRevert: false, error: null })
+      const needsRefresh = payload.analysisReanchored === false
+      setItemAction(resId, {
+        inFlight: null,
+        confirmRevert: false,
+        diffOpen: false,
+        editing: false,
+        draft: undefined,
+        undoStack: [],
+        editedAfterApproval: false,
+        confirmApply: false,
+        analysisOutdated: needsRefresh,
+        warning: needsRefresh
+          ? (payload.warning || 'File was restored on disk, but the stored analysis could not be re-anchored automatically. Refresh analysis before resolving again.')
+          : null,
+        error: null,
+      })
+    } catch (err) {
+      setItemAction(resId, { inFlight: null, error: err.message })
+    }
+  }
+
+  const handleResolveAgain = async (item, resId) => {
+    if (!item) return
+    setItemAction(resId, { inFlight: 'resolve_again', error: null })
+    try {
+      const priorRes = resId ? resolutionsMap[resId] : null
+      const replacement = priorRes?.replacement ?? item?.resolution?.suggested_code ?? ''
+      const regionId = String(priorRes?.regionId ?? item.regionId ?? '')
+      const resp = await fetch(`${API_BASE}/api/resolutions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          suggestionId: item.id || '',
+          repositoryRoot: item.repository,
+          file: item.file,
+          collisionKey: item.collisionKey || '',
+          revision: item.revision || 1,
+          regionId,
+          replacement,
+        }),
+      })
+      const payload = await resp.json()
+      if (!resp.ok || !payload?.success) {
+        const code = payload?.error?.code || ''
+        const message = payload?.error?.message || code || 'Could not create a fresh proposal'
+        setItemAction(resId, {
+          inFlight: null,
+          analysisOutdated: code === 'STALE_FILE',
+          warning: code === 'STALE_FILE'
+            ? 'Stored analysis is outdated for this file. Refresh analysis before resolving again.'
+            : null,
+          error: code === 'STALE_FILE' ? null : message,
+        })
+        return
+      }
+      const freshRes = payload.data
+      setResolutionsMap((prev) => ({ ...prev, [freshRes.id]: freshRes }))
+      setSuggestions((prev) =>
+        prev.map((sug) => (sug.id === item.id || sug.resolutionId === resId ? { ...sug, resolutionId: freshRes.id } : sug)),
+      )
+      setActionState((prev) => {
+        const next = { ...prev }
+        if (resId) delete next[resId]
+        next[freshRes.id] = {}
+        return next
+      })
+      setPendingRefresh(null)
     } catch (err) {
       setItemAction(resId, { inFlight: null, error: err.message })
     }
@@ -459,6 +544,7 @@ function Resolve({
 
   const handleRefreshAnalysis = async (item) => {
     setGlobalError(null)
+    setPendingRefresh(null)
     try {
       await fetchJson(`${API_BASE}/api/analysis/refresh`, {
         method: 'POST',
@@ -491,6 +577,33 @@ function Resolve({
       })),
     [allConflicts, analysisList],
   )
+
+  const getAtRiskFileConflicts = (file, excludeResId) =>
+    displayItems
+      .filter(({ item }) => item.file === file && item.resolutionId && item.resolutionId !== excludeResId)
+      .map(({ item, displayName }) => {
+        const res = resolutionsMap[item.resolutionId]
+        const act = actionState[item.resolutionId] || {}
+        const original = item?.resolution?.suggested_code ?? ''
+        const baseline = res?.replacement !== undefined ? res.replacement : original
+        const hasDraft = act.draft !== undefined && act.draft !== baseline
+        const reasons = []
+        if (res?.approvalStatus === 'approved' || res?.status === 'approved') reasons.push('approved')
+        else if (res?.status === 'previewed') reasons.push('previewed')
+        if (hasDraft || act.editedAfterApproval) reasons.push('unsaved edits')
+        if (reasons.length === 0) return null
+        return { id: item.resolutionId, name: displayName, reasons }
+      })
+      .filter(Boolean)
+
+  const requestRefreshAnalysis = (item, resId) => {
+    const atRisk = getAtRiskFileConflicts(item.file, resId)
+    if (atRisk.length > 0) {
+      setPendingRefresh({ item, resId, atRisk })
+      return
+    }
+    handleRefreshAnalysis(item)
+  }
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -821,7 +934,7 @@ function Resolve({
 
   const isApprovedServer = selectedResolution?.approvalStatus === 'approved'
   const isApprovedEffective =
-    isApprovedServer && !selectedActions.editedAfterApproval && !hasUnsavedDraft
+    !isReverted && isApprovedServer && !selectedActions.editedAfterApproval && !hasUnsavedDraft
   const approvalResetNotice = Boolean(selectedActions.editedAfterApproval)
 
   const lang = languageForFile(selectedItem?.file)
@@ -849,6 +962,8 @@ function Resolve({
     if (isValFailed) stepStates[3] = 'failed'
     else if (validationStatus === 'passed') stepStates[3] = 'done'
     else stepStates[3] = 'active'
+  } else if (isReverted) {
+    // Reverted resets all steps.
   } else if (approvalResetNotice || hasUnsavedDraft) {
     stepStates[0] = 'active'
   } else if (isApprovedEffective) {
@@ -1127,19 +1242,50 @@ function Resolve({
                   </div>
                 )}
 
-                {(isStale || isStaleError) && (
+                {(isStale || isStaleError || selectedActions.analysisOutdated) && (
                   <div className="resolve-banner resolve-banner-warning" role="alert">
                     <div>
-                      <strong>Stale file:</strong> The working-tree file or conflict region changed after analysis.
-                      Re-analyze before approving or applying.
+                      <strong>{selectedActions.analysisOutdated ? 'Analysis outdated:' : 'Stale file:'}</strong>{' '}
+                      {selectedActions.warning ||
+                        'The working-tree file or conflict region changed after analysis. Re-analyze before approving or applying.'}
                     </div>
                     <button
                       type="button"
                       className="resolve-btn resolve-btn-sm"
-                      onClick={() => handleRefreshAnalysis(selectedItem)}
+                      onClick={() => requestRefreshAnalysis(selectedItem, selectedResId)}
                     >
                       Refresh Analysis
                     </button>
+                  </div>
+                )}
+
+                {pendingRefresh && pendingRefresh.item?.file === selectedItem?.file && (
+                  <div className="resolve-banner resolve-banner-warning" role="alert">
+                    <div>
+                      <strong>Warning:</strong> Refreshing analysis for{' '}
+                      <code className="resolve-mono">{pendingRefresh.item.file}</code> will mark these other
+                      conflicts stale and discard their approvals or edits:{' '}
+                      {pendingRefresh.atRisk
+                        .map((entry) => `${entry.name} (${entry.reasons.join(', ')})`)
+                        .join('; ')}
+                      .
+                    </div>
+                    <div className="resolve-action-buttons">
+                      <button
+                        type="button"
+                        className="resolve-btn resolve-btn-sm"
+                        onClick={() => handleRefreshAnalysis(pendingRefresh.item)}
+                      >
+                        Refresh Analysis Anyway
+                      </button>
+                      <button
+                        type="button"
+                        className="resolve-btn resolve-btn-sm"
+                        onClick={() => setPendingRefresh(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1387,7 +1533,11 @@ function Resolve({
                         ) : (
                           <div className="resolve-panel resolve-slot-panel ai-suggestion-block">
                             <div className="resolve-panel-header resolve-result-header">
-                              <span>Result{selectedActions.editing ? ' (editing)' : ''}</span>
+                              <span>
+                                {isReverted
+                                  ? 'Result — Previous proposal, not on disk'
+                                  : `Result${selectedActions.editing ? ' (editing)' : ''}`}
+                              </span>
                               <div className="resolve-result-actions">
                                 <button
                                   type="button"
@@ -1521,11 +1671,11 @@ function Resolve({
                   </span>
                 )}
 
-                {!isApplied && (
+                {!isApplied && !isReverted && (
                   <button
                     type="button"
                     className="resolve-btn"
-                    disabled={Boolean(inFlight) || isReverted || isStale || isManualReview}
+                    disabled={Boolean(inFlight) || isStale || isManualReview}
                     onClick={() => {
                       if (!hasUnsavedDraft && diffText && selectedActions.diffOpen) {
                         setItemAction(selectedResId, { diffOpen: false })
@@ -1539,6 +1689,17 @@ function Resolve({
                       : !hasUnsavedDraft && selectedActions.diffOpen && diffText
                         ? 'Hide Diff'
                         : 'Preview Diff'}
+                  </button>
+                )}
+
+                {isReverted && (
+                  <button
+                    type="button"
+                    className="resolve-btn resolve-btn-approve"
+                    disabled={Boolean(inFlight)}
+                    onClick={() => handleResolveAgain(selectedItem, selectedResId)}
+                  >
+                    {inFlight === 'resolve_again' ? 'Creating proposal…' : 'Resolve again'}
                   </button>
                 )}
 
@@ -1588,7 +1749,7 @@ function Resolve({
                   </>
                 )}
 
-                {(isApplied || isReverted || validationStatus !== 'not_run') && (
+                {(isApplied || validationStatus !== 'not_run') && (
                   <button
                     type="button"
                     className="resolve-btn"
@@ -1636,12 +1797,6 @@ function Resolve({
                       Cancel
                     </button>
                   </div>
-                )}
-
-                {isReverted && (
-                  <span className="resolve-reverted-note">
-                    Patch was safely rolled back to original content.
-                  </span>
                 )}
               </div>
             </footer>

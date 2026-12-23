@@ -723,3 +723,282 @@ func TestAPI_PreviewEditResetsApproval(t *testing.T) {
 	}
 }
 
+func TestAPI_RevertedCannotBePreviewedOrApplied(t *testing.T) {
+	content := "// top\n<<<<<<< ours\nfn_ours();\n=======\nfn_theirs();\n>>>>>>> theirs\n// bottom\n"
+	repo, run, handler, analysis := setupTestServerWithConflict(t, "file.js", content)
+
+	res := resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   "sug-rev",
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "file.js",
+		Revision:       1,
+		RegionID:       "0",
+		Base:           analysis.ConflictRegions[0].Base,
+		Ours:           analysis.ConflictRegions[0].Ours,
+		Theirs:         analysis.ConflictRegions[0].Theirs,
+		Replacement:    "fn_merged();",
+		Status:         resolutions.StatusProposed,
+		ApprovalStatus: resolutions.ApprovalNone,
+		CreatedAt:      time.Now().UTC(),
+	}
+	run.SaveResolution(res)
+
+	body := map[string]any{
+		"resolutionId":       res.ID,
+		"repositoryRoot":     repo,
+		"file":               "file.js",
+		"suggestionRevision": 1,
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/preview", body); rec.Code != http.StatusOK {
+		t.Fatalf("preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/approve", body); rec.Code != http.StatusOK {
+		t.Fatalf("approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/apply", body); rec.Code != http.StatusOK {
+		t.Fatalf("apply failed: %d %s", rec.Code, rec.Body.String())
+	}
+	recRev := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/revert", body)
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("revert failed: %d %s", recRev.Code, recRev.Body.String())
+	}
+	var revResp struct {
+		Success            bool                   `json:"success"`
+		Data               resolutions.Resolution `json:"data"`
+		AnalysisReanchored bool                   `json:"analysisReanchored"`
+	}
+	if err := json.NewDecoder(recRev.Body).Decode(&revResp); err != nil {
+		t.Fatalf("decode revert response: %v", err)
+	}
+	if !revResp.AnalysisReanchored {
+		t.Fatalf("expected analysisReanchored=true after revert")
+	}
+	if revResp.Data.ApprovalStatus != resolutions.ApprovalExpired {
+		t.Errorf("expected expired approval after revert, got %q", revResp.Data.ApprovalStatus)
+	}
+
+	// Simulate a legacy reverted record that still carries ApprovalApproved.
+	legacy, _ := run.GetResolution(res.ID)
+	legacy.ApprovalStatus = resolutions.ApprovalApproved
+	run.SaveResolution(legacy)
+
+	for _, action := range []string{"preview", "approve", "apply"} {
+		rec := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/"+action, body)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict for %s on reverted record, got %d: %s", action, rec.Code, rec.Body.String())
+		}
+		code, _ := parseErrorResponse(t, rec)
+		if code != string(resolutions.CodeAlreadyApplied) {
+			t.Errorf("expected ALREADY_APPLIED for %s on reverted record, got %s", action, code)
+		}
+	}
+
+	stillReverted, _ := run.GetResolution(res.ID)
+	if stillReverted.Status != resolutions.StatusReverted {
+		t.Errorf("reverted status mutated to %q", stillReverted.Status)
+	}
+	disk, _ := os.ReadFile(filepath.Join(repo, "file.js"))
+	if string(disk) != content {
+		t.Errorf("disk file was modified after rejected reverted mutations")
+	}
+}
+
+func TestAPI_FullCycle_RealSample2(t *testing.T) {
+	realPath := filepath.Join("..", "..", "..", "conflicts", "sample2.py")
+	rawBytes, err := os.ReadFile(realPath)
+	if err != nil {
+		t.Fatalf("read real sample2.py: %v", err)
+	}
+	origContent := string(rawBytes)
+	origHash := fileutil.HashContent(rawBytes)
+
+	repo, run, handler, analysis := setupTestServerWithConflict(t, "conflicts/sample2.py", origContent)
+	if len(analysis.ConflictRegions) != 8 {
+		t.Fatalf("expected 8 conflict regions in sample2.py, got %d", len(analysis.ConflictRegions))
+	}
+
+	reg3 := analysis.ConflictRegions[3]
+	reg4 := analysis.ConflictRegions[4]
+	replacement3 := reg3.Ours + "\n" + reg3.Theirs
+	if strings.Contains(origContent, "\r\n") && !strings.HasSuffix(replacement3, "\r") {
+		replacement3 = strings.ReplaceAll(replacement3, "\n", "\r\n")
+	}
+	collisionKey3 := "conflicts/sample2.py||Region|region_3|346-364"
+	sugID3 := fmt.Sprintf("%s|conflicts/sample2.py|%s", repo, collisionKey3)
+
+	res3 := resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   sugID3,
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "conflicts/sample2.py",
+		CollisionKey:   collisionKey3,
+		Revision:       1,
+		RegionID:       "3",
+		StartLine:      reg3.StartLine,
+		EndLine:        reg3.EndLine,
+		ContentHash:    origHash,
+		Base:           reg3.Base,
+		Ours:           reg3.Ours,
+		Theirs:         reg3.Theirs,
+		Replacement:    replacement3,
+		Status:         resolutions.StatusProposed,
+		ApprovalStatus: resolutions.ApprovalNone,
+		CreatedAt:      time.Now().UTC(),
+	}
+	run.SaveResolution(res3)
+	run.SaveSuggestion(repo, runstate.Suggestion{
+		ID:           sugID3,
+		File:         "conflicts/sample2.py",
+		Repository:   repo,
+		CollisionKey: collisionKey3,
+		Revision:     1,
+		RegionID:     "3",
+		ResolutionID: res3.ID,
+		Status:       runstate.StatusComplete,
+	})
+
+	// Seed sibling region 4 with an existing approval and custom edit.
+	res4 := resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   "sug-4",
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "conflicts/sample2.py",
+		CollisionKey:   "conflicts/sample2.py||Region|region_4|383-399",
+		Revision:       1,
+		RegionID:       "4",
+		StartLine:      reg4.StartLine,
+		EndLine:        reg4.EndLine,
+		ContentHash:    origHash,
+		Base:           reg4.Base,
+		Ours:           reg4.Ours,
+		Theirs:         reg4.Theirs,
+		Replacement:    "    def apply_b2b_terms(self, order):\n        return True  # edited sibling\n",
+		Status:         resolutions.StatusApproved,
+		ApprovalStatus: resolutions.ApprovalApproved,
+		ApprovedAt:     time.Now().UTC(),
+		CreatedAt:      time.Now().UTC().Add(time.Millisecond),
+	}
+	run.SaveResolution(res4)
+
+	body := func(id string) map[string]any {
+		return map[string]any{
+			"resolutionId":       id,
+			"repositoryRoot":     repo,
+			"file":               "conflicts/sample2.py",
+			"suggestionRevision": 1,
+		}
+	}
+
+	// 1. Preview -> Approve -> Apply region 3.
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res3.ID+"/preview", body(res3.ID)); rec.Code != http.StatusOK {
+		t.Fatalf("initial preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res3.ID+"/approve", body(res3.ID)); rec.Code != http.StatusOK {
+		t.Fatalf("initial approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res3.ID+"/apply", body(res3.ID)); rec.Code != http.StatusOK {
+		t.Fatalf("initial apply failed: %d %s", rec.Code, rec.Body.String())
+	}
+	afterApply1, _ := os.ReadFile(filepath.Join(repo, "conflicts/sample2.py"))
+	if fileutil.HashContent(afterApply1) == origHash {
+		t.Fatal("expected sample2.py hash to change after apply")
+	}
+
+	// 2. Revert region 3 and confirm full restoration + analysis re-anchor + sibling preserved.
+	recRev := doPostJSON(t, handler, "/api/resolutions/"+res3.ID+"/revert", body(res3.ID))
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("revert failed: %d %s", recRev.Code, recRev.Body.String())
+	}
+	var revResp struct {
+		Success            bool                   `json:"success"`
+		Data               resolutions.Resolution `json:"data"`
+		AnalysisReanchored bool                   `json:"analysisReanchored"`
+	}
+	if err := json.NewDecoder(recRev.Body).Decode(&revResp); err != nil {
+		t.Fatalf("decode revert: %v", err)
+	}
+	if !revResp.AnalysisReanchored {
+		t.Fatal("expected sample2.py analysis to re-anchor cleanly on revert")
+	}
+	restored, _ := os.ReadFile(filepath.Join(repo, "conflicts/sample2.py"))
+	if fileutil.HashContent(restored) != origHash {
+		t.Fatalf("restored sample2.py hash mismatch")
+	}
+	reanchoredAnalysis, _ := run.GetAnalysis(repo, "conflicts/sample2.py")
+	if len(reanchoredAnalysis.ConflictRegions) != 8 || reanchoredAnalysis.ContentHash != origHash {
+		t.Fatalf("expected 8 regions and original hash after revert, got %d / %s", len(reanchoredAnalysis.ConflictRegions), reanchoredAnalysis.ContentHash)
+	}
+	siblingAfterRevert, _ := run.GetResolution(res4.ID)
+	if siblingAfterRevert.RegionID != "4" ||
+		siblingAfterRevert.ApprovalStatus != resolutions.ApprovalApproved ||
+		!strings.Contains(siblingAfterRevert.Replacement, "edited sibling") {
+		t.Fatalf("sibling approval/edit lost after revert: %+v", siblingAfterRevert)
+	}
+
+	// 3. Reverted record cannot be previewed or applied.
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res3.ID+"/preview", body(res3.ID)); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 previewing reverted record, got %d", rec.Code)
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+res3.ID+"/apply", body(res3.ID)); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 applying reverted record, got %d", rec.Code)
+	}
+
+	// 4. Resolve again creates a brand-new unapproved proposal starting at Preview.
+	recFresh := doPostJSON(t, handler, "/api/resolutions", map[string]any{
+		"suggestionId":   sugID3,
+		"repositoryRoot": repo,
+		"file":           "conflicts/sample2.py",
+		"collisionKey":   collisionKey3,
+		"revision":       1,
+		"regionId":       revResp.Data.RegionID,
+		"replacement":    replacement3,
+	})
+	if recFresh.Code != http.StatusCreated {
+		t.Fatalf("resolve again failed: %d %s", recFresh.Code, recFresh.Body.String())
+	}
+	var freshResp struct {
+		Success bool                   `json:"success"`
+		Data    resolutions.Resolution `json:"data"`
+	}
+	if err := json.NewDecoder(recFresh.Body).Decode(&freshResp); err != nil {
+		t.Fatalf("decode fresh proposal: %v", err)
+	}
+	fresh := freshResp.Data
+	if fresh.ID == res3.ID {
+		t.Fatal("expected new resolution ID on resolve again")
+	}
+	if fresh.Status != resolutions.StatusProposed || fresh.ApprovalStatus != resolutions.ApprovalNone || !fresh.ApprovedAt.IsZero() {
+		t.Fatalf("expected fresh unapproved proposal, got status=%s approval=%s approvedAt=%v", fresh.Status, fresh.ApprovalStatus, fresh.ApprovedAt)
+	}
+	if sug, ok := run.FindSuggestion(repo, "conflicts/sample2.py", collisionKey3); !ok || sug.ResolutionID != fresh.ID {
+		t.Fatalf("expected stored suggestion to link to fresh resolution %s, got %+v", fresh.ID, sug)
+	}
+
+	// 5. Preview -> Approve -> Apply on the fresh proposal.
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+fresh.ID+"/apply", body(fresh.ID)); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 applying unapproved fresh proposal, got %d", rec.Code)
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+fresh.ID+"/preview", body(fresh.ID)); rec.Code != http.StatusOK {
+		t.Fatalf("fresh preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+fresh.ID+"/approve", body(fresh.ID)); rec.Code != http.StatusOK {
+		t.Fatalf("fresh approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+fresh.ID+"/apply", body(fresh.ID)); rec.Code != http.StatusOK {
+		t.Fatalf("fresh apply failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	afterApply2, _ := os.ReadFile(filepath.Join(repo, "conflicts/sample2.py"))
+	if string(afterApply2) != string(afterApply1) {
+		t.Fatalf("second apply produced different file contents than first apply")
+	}
+	siblingFinal, _ := run.GetResolution(res4.ID)
+	if siblingFinal.RegionID != "3" || siblingFinal.ApprovalStatus != resolutions.ApprovalApproved {
+		t.Fatalf("sibling lost after second apply: region=%s approval=%s", siblingFinal.RegionID, siblingFinal.ApprovalStatus)
+	}
+}
+

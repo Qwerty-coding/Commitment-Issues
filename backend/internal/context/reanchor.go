@@ -158,6 +158,99 @@ func signatureMultisetsAgree(old []git.ConflictRegion, mapped map[string]string,
 	return true
 }
 
+// RollbackReanchorResult describes the outcome of re-anchoring a stored
+// analysis after one reverted conflict region was restored to disk.
+type RollbackReanchorResult struct {
+	Analysis         FileAnalysis
+	MappedRegionIDs  map[string]string
+	RestoredRegionID string
+	OK               bool
+}
+
+// ReanchorAfterRollback re-parses restoredContent (the file AFTER a reverted
+// region was written back to disk) and updates the analysis snapshot in place
+// so surviving conflict regions keep their existing approvals and edits.
+//
+// The restored region must match exactly one region in restoredContent by
+// full marker-block signature (ours+base+theirs), and every previously tracked
+// region in prev must match exactly one distinct remaining region. Duplicate
+// or unmatched signatures return OK=false so callers never guess.
+func ReanchorAfterRollback(prev FileAnalysis, restoredContent []byte, restoredRegion git.ConflictRegion) RollbackReanchorResult {
+	res := RollbackReanchorResult{Analysis: prev, MappedRegionIDs: map[string]string{}, OK: false}
+	if restoredRegion.Ours == "" && restoredRegion.Base == "" && restoredRegion.Theirs == "" {
+		return res
+	}
+
+	newRegions := git.ParseConflictRegions(string(restoredContent)).Regions
+	if len(newRegions) != len(prev.ConflictRegions)+1 {
+		return res
+	}
+
+	newBySig := make(map[string][]int, len(newRegions))
+	for i, r := range newRegions {
+		sig := regionSignature(r)
+		newBySig[sig] = append(newBySig[sig], i)
+	}
+
+	restoredSig := regionSignature(restoredRegion)
+	restoredMatches := newBySig[restoredSig]
+	if len(restoredMatches) != 1 {
+		return res
+	}
+	restoredIdx := restoredMatches[0]
+
+	usedNew := map[int]struct{}{restoredIdx: {}}
+	mapped := make(map[string]string, len(prev.ConflictRegions))
+
+	for _, old := range prev.ConflictRegions {
+		sig := regionSignature(old)
+		if sig == restoredSig {
+			return res
+		}
+		var available []int
+		for _, idx := range newBySig[sig] {
+			if _, taken := usedNew[idx]; !taken {
+				available = append(available, idx)
+			}
+		}
+		if len(available) != 1 {
+			return res
+		}
+		newIdx := available[0]
+		usedNew[newIdx] = struct{}{}
+		mapped[fmt.Sprintf("%d", old.Index)] = fmt.Sprintf("%d", newRegions[newIdx].Index)
+	}
+
+	if len(usedNew) != len(newRegions) {
+		return res
+	}
+	if !signatureMultisetsAgree(prev.ConflictRegions, mapped, newRegionsWithout(newRegions, restoredIdx)) {
+		return res
+	}
+
+	updated := prev
+	updated.ConflictRegions = newRegions
+	updated.ContentHash = fileutil.HashContent(restoredContent)
+	updated.RegionContextHashes = regionHashesFor(restoredContent, newRegions)
+
+	res.Analysis = updated
+	res.MappedRegionIDs = mapped
+	res.RestoredRegionID = fmt.Sprintf("%d", newRegions[restoredIdx].Index)
+	res.OK = true
+	return res
+}
+
+func newRegionsWithout(regions []git.ConflictRegion, skipIdx int) []git.ConflictRegion {
+	out := make([]git.ConflictRegion, 0, len(regions)-1)
+	for i, r := range regions {
+		if i == skipIdx {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // regionHashesFor computes per-region context hashes for the given regions
 // against the file content, keyed by fmt.Sprintf("%d", region.Index).
 func regionHashesFor(content []byte, regions []git.ConflictRegion) map[string]string {
