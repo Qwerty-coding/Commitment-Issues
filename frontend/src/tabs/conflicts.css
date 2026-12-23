@@ -5,6 +5,12 @@
   background-color: var(--bg, #f8f9fa);
 }
 
+.conflicts-page.conflicts-embedded {
+  min-height: 0;
+  padding: 12px 14px;
+  background: transparent;
+}
+
 .conflicts-subtitle {
   color: #555;
   margin-top: 4px;

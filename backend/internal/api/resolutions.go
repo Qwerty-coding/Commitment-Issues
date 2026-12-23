@@ -421,7 +421,13 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 	// Update the resolution (including any accepted edit). Keep the
 	// per-collision replacement on the record; only the combined text is used
 	// to build the preview so it can be recomputed as siblings change.
+	// Changing the replacement invalidates any prior approval so apply cannot
+	// write unreviewed edits.
 	if req.Replacement != "" {
+		if req.Replacement != res.Replacement {
+			res.ApprovalStatus = resolutions.ApprovalNone
+			res.ApprovedAt = time.Time{}
+		}
 		res.Replacement = req.Replacement
 	}
 	prevStatus := res.Status

@@ -4,10 +4,10 @@ import { API_BASE, fetchJson, isAbort } from '../lib/api'
 import { GitCompare, Layers, AlertCircle } from 'lucide-react'
 import './treediff.css'
 
-function Treediff() {
+function Treediff({ embedded = false, fileProp } = {}) {
   const location = useLocation()
   const query = new URLSearchParams(location.search)
-  const file = query.get('file') || ''
+  const file = fileProp !== undefined ? fileProp : (query.get('file') || '')
 
   const [analyses, setAnalyses] = useState([])
   const [loading, setLoading] = useState(true)
@@ -35,16 +35,16 @@ function Treediff() {
   }, [file])
 
   if (loading) {
-    return <div className="treediff-page"><h2>Loading TreeDiff...</h2></div>
+    return <div className={embedded ? 'treediff-page treediff-embedded' : 'treediff-page'}><h2>Loading TreeDiff...</h2></div>
   }
 
   if (error) {
-    return <div className="treediff-page"><h2>Error loading TreeDiff: {error}</h2></div>
+    return <div className={embedded ? 'treediff-page treediff-embedded' : 'treediff-page'}><h2>Error loading TreeDiff: {error}</h2></div>
   }
 
   if (!analyses.length) {
     return (
-      <div className="treediff-page">
+      <div className={embedded ? 'treediff-page treediff-embedded' : 'treediff-page'}>
         <div className="empty-diff-box">
           <AlertCircle size={32} style={{ color: '#94a3b8', marginBottom: '8px' }} />
           <h2>No TreeDiff data available.</h2>
@@ -105,11 +105,13 @@ function Treediff() {
   }
 
   return (
-    <div className="treediff-page">
-      <div className="treediff-page-header">
-        <h1>TreeDiff {file ? `for ${file}` : 'for all conflicted files'}</h1>
-        <p>Structural AST node differences extracted via Tree-Sitter grammars.</p>
-      </div>
+    <div className={embedded ? 'treediff-page treediff-embedded' : 'treediff-page'}>
+      {!embedded && (
+        <div className="treediff-page-header">
+          <h1>TreeDiff {file ? `for ${file}` : 'for all conflicted files'}</h1>
+          <p>Structural AST node differences extracted via Tree-Sitter grammars.</p>
+        </div>
+      )}
 
       {analyses.map((analysis) => {
         const baseAst = analysis.baseAst || analysis.BaseAST

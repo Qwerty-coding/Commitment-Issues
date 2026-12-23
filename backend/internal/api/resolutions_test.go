@@ -614,3 +614,112 @@ func TestAPI_CreateResolution_Proposal(t *testing.T) {
 	}
 }
 
+func TestAPI_PreviewEditResetsApproval(t *testing.T) {
+	content := "// top\n<<<<<<< ours\nfn_ours();\n=======\nfn_theirs();\n>>>>>>> theirs\n// bottom\n"
+	repo, run, handler, _ := setupTestServerWithConflict(t, "file.js", content)
+
+	res := resolutions.Resolution{
+		ID:             resolutions.NewID(),
+		SuggestionID:   "sug-1",
+		RunID:          run.ID,
+		Repository:     repo,
+		File:           "file.js",
+		Revision:       1,
+		RegionID:       "0",
+		Replacement:    "fn_original();",
+		Status:         resolutions.StatusProposed,
+		ApprovalStatus: resolutions.ApprovalNone,
+		CreatedAt:      time.Now().UTC(),
+	}
+	run.SaveResolution(res)
+
+	// 1. Approve original replacement.
+	recApprove := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/approve", map[string]any{
+		"resolutionId":       res.ID,
+		"repositoryRoot":     repo,
+		"file":               "file.js",
+		"suggestionRevision": 1,
+	})
+	if recApprove.Code != http.StatusOK {
+		t.Fatalf("approve failed: %d: %s", recApprove.Code, recApprove.Body.String())
+	}
+	var appResp struct {
+		Success bool                   `json:"success"`
+		Data    resolutions.Resolution `json:"data"`
+	}
+	if err := json.NewDecoder(recApprove.Body).Decode(&appResp); err != nil {
+		t.Fatalf("decode approve response: %v", err)
+	}
+	if appResp.Data.ApprovalStatus != resolutions.ApprovalApproved || appResp.Data.ApprovedAt.IsZero() {
+		t.Fatalf("expected approved status and non-zero approvedAt, got %q / %v", appResp.Data.ApprovalStatus, appResp.Data.ApprovedAt)
+	}
+
+	// 2. Preview with the same replacement preserves approval.
+	recSame := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/preview", map[string]any{
+		"resolutionId":       res.ID,
+		"repositoryRoot":     repo,
+		"file":               "file.js",
+		"suggestionRevision": 1,
+		"replacement":        "fn_original();",
+	})
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("preview (same replacement) failed: %d: %s", recSame.Code, recSame.Body.String())
+	}
+	var sameResp struct {
+		Success bool                   `json:"success"`
+		Data    resolutions.Resolution `json:"data"`
+	}
+	if err := json.NewDecoder(recSame.Body).Decode(&sameResp); err != nil {
+		t.Fatalf("decode same preview response: %v", err)
+	}
+	if sameResp.Data.ApprovalStatus != resolutions.ApprovalApproved || sameResp.Data.ApprovedAt.IsZero() {
+		t.Fatalf("expected preview with unchanged replacement to preserve approval, got %q / %v", sameResp.Data.ApprovalStatus, sameResp.Data.ApprovedAt)
+	}
+
+	// 3. Preview with an edited replacement resets approval.
+	recEdit := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/preview", map[string]any{
+		"resolutionId":       res.ID,
+		"repositoryRoot":     repo,
+		"file":               "file.js",
+		"suggestionRevision": 1,
+		"replacement":        "fn_edited();",
+	})
+	if recEdit.Code != http.StatusOK {
+		t.Fatalf("preview (edited replacement) failed: %d: %s", recEdit.Code, recEdit.Body.String())
+	}
+	var editResp struct {
+		Success bool                   `json:"success"`
+		Data    resolutions.Resolution `json:"data"`
+	}
+	if err := json.NewDecoder(recEdit.Body).Decode(&editResp); err != nil {
+		t.Fatalf("decode edited preview response: %v", err)
+	}
+	if editResp.Data.Status != resolutions.StatusPreviewed {
+		t.Errorf("expected status previewed, got %s", editResp.Data.Status)
+	}
+	if editResp.Data.ApprovalStatus != resolutions.ApprovalNone {
+		t.Errorf("expected approvalStatus none after edit preview, got %q", editResp.Data.ApprovalStatus)
+	}
+	if !editResp.Data.ApprovedAt.IsZero() {
+		t.Errorf("expected approvedAt to be cleared after edit preview, got %v", editResp.Data.ApprovedAt)
+	}
+	if editResp.Data.Replacement != "fn_edited();" {
+		t.Errorf("expected replacement fn_edited();, got %q", editResp.Data.Replacement)
+	}
+
+	// 4. Apply must be rejected with NOT_APPROVED.
+	recApply := doPostJSON(t, handler, "/api/resolutions/"+res.ID+"/apply", map[string]any{
+		"resolutionId":       res.ID,
+		"repositoryRoot":     repo,
+		"file":               "file.js",
+		"suggestionRevision": 1,
+	})
+	if recApply.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden after edit preview invalidated approval, got %d: %s", recApply.Code, recApply.Body.String())
+	}
+	code, _ := parseErrorResponse(t, recApply)
+	if code != string(resolutions.CodeNotApproved) {
+		t.Errorf("expected NOT_APPROVED, got %s", code)
+	}
+}
+

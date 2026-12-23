@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { API_BASE, fetchJson, isAbort } from '../lib/api'
 import Highlight from '../components/Highlight'
@@ -6,13 +6,27 @@ import { languageForFile } from '../lib/highlightLang'
 import { AlertTriangle, CheckCircle2 } from 'lucide-react'
 import './conflicts.css'
 
-function Conflicts() {
+function Conflicts({ embedded = false, selectedFileProp = '' } = {}) {
   const [analyses, setAnalyses] = useState([])
-  const [selectedFile, setSelectedFile] = useState('')
+  const [selectionState, setSelectionState] = useState({ prop: selectedFileProp, file: '' })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [reloadKey, setReloadKey] = useState(0)
   const navigate = useNavigate()
+
+  const selectedFile =
+    selectionState.prop === selectedFileProp && selectionState.file
+      ? selectionState.file
+      : (selectedFileProp && analyses.some((a) => a.file === selectedFileProp)
+        ? selectedFileProp
+        : (selectionState.file && analyses.some((a) => a.file === selectionState.file)
+          ? selectionState.file
+          : (analyses[0]?.file || '')))
+
+  const setSelectedFile = useCallback(
+    (file) => setSelectionState({ prop: selectedFileProp, file }),
+    [selectedFileProp],
+  )
 
   useEffect(() => {
     const controller = new AbortController()
@@ -21,9 +35,6 @@ function Conflicts() {
       .then((payload) => {
         const data = payload.data || []
         setAnalyses(data)
-        if (data.length > 0) {
-          setSelectedFile((prev) => (prev && data.some((a) => a.file === prev) ? prev : data[0].file))
-        }
       })
       .catch((err) => {
         if (isAbort(err)) return
@@ -61,8 +72,10 @@ function Conflicts() {
 
   // Keyboard triage: j / ArrowDown selects the next conflict file, k /
   // ArrowUp the previous. Shortcuts are ignored while the user is typing in
-  // an input, textarea or contenteditable so they never hijack typing.
+  // an input, textarea or contenteditable so they never hijack typing, and
+  // disabled when embedded inside Resolve (which owns keyboard shortcuts).
   useEffect(() => {
+    if (embedded) return
     const onKeyDown = (event) => {
       const target = event.target
       const tag = target?.tagName?.toLowerCase()
@@ -83,7 +96,7 @@ function Conflicts() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [analyses, selectedFile])
+  }, [analyses, selectedFile, embedded, setSelectedFile])
 
   const selectedAnalysis = analyses.find((analysis) => analysis.file === selectedFile)
   const selectedLanguage = languageForFile(selectedFile)
@@ -136,38 +149,42 @@ function Conflicts() {
   }
 
   if (loading) {
-    return <div className="conflicts-page"><h2>Loading conflict analysis...</h2></div>
+    return <div className={embedded ? 'conflicts-page conflicts-embedded' : 'conflicts-page'}><h2>Loading conflict analysis...</h2></div>
   }
 
   if (error) {
-    return <div className="conflicts-page"><h2>Error loading conflict analysis: {error}</h2></div>
+    return <div className={embedded ? 'conflicts-page conflicts-embedded' : 'conflicts-page'}><h2>Error loading conflict analysis: {error}</h2></div>
   }
 
   return (
-    <div className="conflicts-page">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-        <h1>Merge Conflicts</h1>
-        <button
-          type="button"
-          onClick={handleRefresh}
-          style={{
-            padding: '7px 14px',
-            fontSize: '13px',
-            fontWeight: 500,
-            borderRadius: '8px',
-            border: '1px solid var(--card-border, #dde2ea)',
-            background: 'var(--card-bg, #ffffff)',
-            color: 'var(--text-primary, #101828)',
-            cursor: 'pointer',
-          }}
-        >
-          Refresh Analysis
-        </button>
-      </div>
-      <p className="conflicts-subtitle">
-        Detailed structural collisions and per-side modifications.
-        {' '}<span className="conflicts-shortcut-hint">Tip: press <kbd>j</kbd>/<kbd>k</kbd> to move between files.</span>
-      </p>
+    <div className={embedded ? 'conflicts-page conflicts-embedded' : 'conflicts-page'}>
+      {!embedded && (
+        <>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+            <h1>Merge Conflicts</h1>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              style={{
+                padding: '7px 14px',
+                fontSize: '13px',
+                fontWeight: 500,
+                borderRadius: '8px',
+                border: '1px solid var(--card-border, #dde2ea)',
+                background: 'var(--card-bg, #ffffff)',
+                color: 'var(--text-primary, #101828)',
+                cursor: 'pointer',
+              }}
+            >
+              Refresh Analysis
+            </button>
+          </div>
+          <p className="conflicts-subtitle">
+            Detailed structural collisions and per-side modifications.
+            {' '}<span className="conflicts-shortcut-hint">Tip: press <kbd>j</kbd>/<kbd>k</kbd> to move between files.</span>
+          </p>
+        </>
+      )}
 
       {analyses.length === 0 ? (
         <div className="empty-conflicts-box">

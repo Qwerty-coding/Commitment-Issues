@@ -5,6 +5,12 @@
   background-color: var(--bg, #f8f9fa);
 }
 
+.treediff-page.treediff-embedded {
+  min-height: 0;
+  padding: 12px 14px;
+  background: transparent;
+}
+
 .treediff-summary {
   display: flex;
   gap: 18px;

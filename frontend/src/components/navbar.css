@@ -8,49 +8,73 @@
     top: 0;
     z-index: 1050;
     border-bottom: 1px solid #2d333b;
-    padding: 0 16px;
+    padding: 0 14px;
+    flex-shrink: 0;
 }
 
 .navbar .container-fluid {
     width: 100%;
+    min-width: 0;
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 12px;
 }
 
 .navbar-brand-group {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
+    min-width: 0;
 }
 
-button.navbar-toggle {
-    background: transparent;
-    border: 1px solid transparent;
+.navbar-brand {
     color: #e6edf3;
-    cursor: pointer;
-    padding: 6px 12px;
-    border-radius: 8px;
+    text-decoration: none;
+    font-size: 14px;
+    font-weight: 600;
+    padding-right: 14px;
+    border-right: 1px solid #2d333b;
+    white-space: nowrap;
+}
+
+.navbar-brand:hover {
+    color: #ffffff;
+}
+
+.navbar-links {
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-size: 16px;
-    font-weight: 600;
-    transition: all 0.2s ease;
+    gap: 2px;
+    min-width: 0;
 }
 
-button.navbar-toggle:hover {
+.navbar-link {
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    color: #adbac7;
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.navbar-link:hover {
+    color: #e6edf3;
     background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.15);
 }
 
-.brand-icon {
-    color: var(--brand, #2563eb);
+.navbar-link.active {
+    color: #ffffff;
+    background-color: #262c36;
+    border-color: #373e47;
 }
 
 .subpart-div {
     display: flex;
     align-items: center;
+    min-width: 0;
 }
 
 .subpart {
@@ -58,47 +82,77 @@ button.navbar-toggle:hover {
     padding: 0;
     list-style: none;
     display: flex;
-    gap: 14px;
+    gap: 8px;
     align-items: center;
+    min-width: 0;
 }
 
 .navbar-pill {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     background-color: #262c36;
-    padding: 6px 12px;
-    border-radius: 20px;
-    font-size: 13px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
     color: #adbac7;
     border: 1px solid #373e47;
+    white-space: nowrap;
+    max-width: 180px;
 }
 
-.navbar-pill span {
+.navbar-pill-incoming {
+    border-color: var(--brand, #2563eb);
+}
+
+.navbar-pill-text {
     font-weight: 500;
     color: #e6edf3;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .navbar-pill-icon {
     color: #768390;
+    flex-shrink: 0;
+}
+
+.navbar-refresh-btn {
+    padding: 5px 10px;
+    font-size: 12.5px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid #373e47;
+    background: transparent;
+    color: #e6edf3;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.navbar-refresh-btn:hover:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.navbar-refresh-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
 }
 
 button.navbar-theme-toggle {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
     border: 1px solid #373e47;
     background-color: #262c36;
     color: #e6edf3;
     cursor: pointer;
-    transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
+    flex-shrink: 0;
 }
 
 button.navbar-theme-toggle:hover {
     background-color: rgba(255, 255, 255, 0.12);
     border-color: rgba(255, 255, 255, 0.25);
-    transform: rotate(15deg);
 }

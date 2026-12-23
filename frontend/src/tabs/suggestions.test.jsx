@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import Suggestions from './suggestions'
+import Resolve from './resolve'
+import { formatDuration } from './resolveHelpers'
 
 const mockSuggestions = [
   {
@@ -28,6 +30,7 @@ const mockSuggestions = [
 ]
 
 const mockResolution = {
+  id: 'res-1',
   resolutionId: 'res-1',
   status: 'proposed',
   approvalStatus: 'none',
@@ -48,7 +51,7 @@ beforeEach(() => {
         ok: true,
         json: async () => ({
           success: true,
-          data: { ...mockResolution, approvalStatus: 'approved' },
+          data: { ...mockResolution, status: 'approved', approvalStatus: 'approved' },
         }),
       })
     }
@@ -66,19 +69,17 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('Suggestions Tab', () => {
-  it('renders suggestion details and deterministic verification badge', async () => {
+describe('Suggestions / Resolve Workspace', () => {
+  it('renders suggestion details and Not verified when verification data is absent', async () => {
     render(
       <MemoryRouter>
         <Suggestions />
       </MemoryRouter>
     )
 
-    await waitFor(() => expect(screen.getByText('src/calc.js')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getAllByText('src/calc.js').length).toBeGreaterThan(0))
     expect(screen.getByText(/calculate · Line 42/i)).toBeInTheDocument()
-
-    // Check deterministic verification badge
-    expect(screen.getByText('Syntax Checked')).toBeInTheDocument()
+    expect(screen.getByText('Not verified')).toBeInTheDocument()
     expect(screen.getByText(/Unified both addition and multiplication/i)).toBeInTheDocument()
   })
 
@@ -89,8 +90,7 @@ describe('Suggestions Tab', () => {
       </MemoryRouter>
     )
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /Approve/i })).toBeInTheDocument())
-    const approveBtn = screen.getByRole('button', { name: /Approve/i })
+    const approveBtn = await screen.findByRole('button', { name: /Explicitly Approve/i })
     fireEvent.click(approveBtn)
 
     await waitFor(() => {
@@ -123,7 +123,7 @@ describe('Suggestions Tab', () => {
     })
   })
 
-  it('renders deterministic verification score and findings checklist when provided', async () => {
+  it('renders Check score and findings checklist when provided', async () => {
     const verifiedSuggestion = [
       {
         ...mockSuggestions[0],
@@ -156,10 +156,113 @@ describe('Suggestions Tab', () => {
       </MemoryRouter>
     )
 
-    await waitFor(() => expect(screen.getByText(/Verified: 65\/100/i)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText(/Check score: 65\/100/i)).toBeInTheDocument())
     expect(screen.getByText(/Deterministic Verification Findings/i)).toBeInTheDocument()
     expect(screen.getByText(/proposed content still contains conflict markers/i)).toBeInTheDocument()
     expect(screen.getByText(/lost essential imports/i)).toBeInTheDocument()
+  })
+
+  it('keeps Not verified for edited code even after reload', async () => {
+    const editedSuggestion = [
+      {
+        ...mockSuggestions[0],
+        resolution: {
+          ...mockSuggestions[0].resolution,
+          suggested_code: 'function calculate(x) { return x; }',
+        },
+        verification: {
+          score: 92,
+          status: 'verified',
+          findings: [],
+        },
+      },
+    ]
+    const persistedEditedRes = {
+      id: 'res-1',
+      status: 'previewed',
+      approvalStatus: 'none',
+      replacement: 'function calculate(x) { return x + 10; }',
+    }
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: editedSuggestion, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: [persistedEditedRes] }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => expect(screen.getByText('Not verified')).toBeInTheDocument())
+    expect(screen.queryByText(/Check score/i)).not.toBeInTheDocument()
+  })
+
+  it('resets to Preview and clears Check score when editing after approval', async () => {
+    const sugWithCode = [
+      {
+        ...mockSuggestions[0],
+        resolution: {
+          ...mockSuggestions[0].resolution,
+          suggested_code: 'function calculate(x) { return x; }',
+        },
+        verification: { score: 95, status: 'verified', findings: [] },
+      },
+    ]
+    const approvedRes = {
+      id: 'res-1',
+      status: 'approved',
+      approvalStatus: 'approved',
+      replacement: 'function calculate(x) { return x; }',
+    }
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: sugWithCode, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: [approvedRes] }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    })
+
+    const { container } = render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => expect(screen.getByText(/Check score: 95\/100/i)).toBeInTheDocument())
+    expect(screen.getByRole('button', { name: /Apply Patch/i })).toBeEnabled()
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit Before Approving/i }))
+    const textarea = container.querySelector('textarea.resolution-edit-area')
+    fireEvent.change(textarea, { target: { value: 'function calculate(x) { return x * 3; }' } })
+
+    expect(screen.getByText('Not verified')).toBeInTheDocument()
+    expect(screen.getByText(/Result changed after approval/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Apply Patch/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeDisabled()
   })
 
   it('updates resolution and sibling appliedResolutionIds on Apply Patch', async () => {
@@ -185,7 +288,7 @@ describe('Suggestions Tab', () => {
           json: async () => ({ success: true, data: twoSuggestions, meta: { total: 2, failed: 0 } }),
         })
       }
-      if (urlStr.endsWith('/api/resolutions')) {
+      if (urlStr.includes('/api/resolutions') && !urlStr.includes('/apply')) {
         return Promise.resolve({
           ok: true,
           json: async () => ({ success: true, data: [approvedOne, approvedTwo] }),
@@ -211,11 +314,17 @@ describe('Suggestions Tab', () => {
       </MemoryRouter>
     )
 
-    const applyButtons = await screen.findAllByRole('button', { name: /Apply Patch/i })
-    fireEvent.click(applyButtons[0])
+    const applyBtn = await screen.findByRole('button', { name: /Apply Patch/i })
+    fireEvent.click(applyBtn)
 
     await waitFor(() => {
-      expect(screen.getAllByRole('button', { name: /Revert Applied Patch/i })).toHaveLength(2)
+      expect(screen.getByRole('button', { name: /Revert Applied Patch/i })).toBeInTheDocument()
+    })
+
+    // Select sibling conflict from the left list — it must also reflect applied state.
+    fireEvent.click(screen.getByRole('tab', { name: /helper/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Revert Applied Patch/i })).toBeInTheDocument()
     })
   })
 
@@ -229,7 +338,7 @@ describe('Suggestions Tab', () => {
           json: async () => ({ success: true, data: mockSuggestions, meta: { total: 1, failed: 0 } }),
         })
       }
-      if (urlStr.endsWith('/api/resolutions')) {
+      if (urlStr.includes('/api/resolutions')) {
         return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [revertedRes] }) })
       }
       return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
@@ -264,7 +373,7 @@ describe('Suggestions Tab', () => {
           json: async () => ({ success: true, data: sugWithCode, meta: { total: 1, failed: 0 } }),
         })
       }
-      if (urlStr.endsWith('/api/resolutions')) {
+      if (urlStr.includes('/api/resolutions') && !urlStr.includes('/preview')) {
         return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [baseRes] }) })
       }
       if (urlStr.includes('/api/resolutions/res-1/preview')) {
@@ -302,6 +411,44 @@ describe('Suggestions Tab', () => {
     })
   })
 
+  it('opens inspector Context tab directly when mounted for /context', async () => {
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: mockSuggestions, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/prompt')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: {
+              files: ['src/calc.js'],
+              repositorySummary: 'Calculator module',
+              estimatedTokens: 120,
+              imports: ['./math'],
+              functions: [],
+              context: 'raw prompt text',
+            },
+          }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/context?file=src/calc.js']}>
+        <Resolve initialView="workspace" initialInspectorOpen={true} initialInspectorTab="context" />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => expect(screen.getByText('Calculator module')).toBeInTheDocument())
+    expect(screen.getByRole('tab', { name: 'Context' })).toHaveAttribute('aria-selected', 'true')
+  })
+
   it('renders friendly empty state instead of error panel for ANALYSIS_NOT_FOUND', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: false,
@@ -331,7 +478,7 @@ describe('Suggestions Tab', () => {
       </MemoryRouter>
     )
 
-    const approveBtn = await screen.findByRole('button', { name: /Approve/i })
+    const approveBtn = await screen.findByRole('button', { name: /Explicitly Approve/i })
     approveBtn.focus()
     fireEvent.keyDown(approveBtn, { key: 'Enter', code: 'Enter' })
 
@@ -347,7 +494,7 @@ describe('Suggestions Tab', () => {
         <Suggestions />
       </MemoryRouter>
     )
-    await screen.findByText('src/calc.js')
+    await screen.findAllByText('src/calc.js')
 
     // Enter on an unapproved resolution must not reach the apply endpoint.
     fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
@@ -376,5 +523,99 @@ describe('Suggestions Tab', () => {
       )
     )
   })
-})
 
+  it('ignores approve and apply shortcuts while viewing Conflicts or TreeDiff', async () => {
+    render(
+      <MemoryRouter>
+        <Resolve initialView="conflicts" />
+      </MemoryRouter>
+    )
+    await screen.findAllByText('src/calc.js')
+
+    fireEvent.keyDown(document.body, { key: 'a', code: 'KeyA' })
+    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
+    fireEvent.keyDown(document.body, { key: 'Enter', code: 'Enter' })
+
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/approve'),
+      expect.anything()
+    )
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/apply'),
+      expect.anything()
+    )
+  })
+
+  it('shows empty filter state and Clear filters instead of falling back to first item', async () => {
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+    await screen.findAllByText('src/calc.js')
+
+    fireEvent.change(screen.getByLabelText('Filter conflicts'), { target: { value: 'does-not-exist' } })
+    expect(screen.getByText('No conflict matches the current filter.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Explicitly Approve/i })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeInTheDocument()
+  })
+
+  it('rejects empty replacement edits client-side before calling preview', async () => {
+    const sugWithCode = [
+      {
+        ...mockSuggestions[0],
+        resolution: {
+          ...mockSuggestions[0].resolution,
+          suggested_code: 'function calculate(x) { return x; }',
+        },
+        verification: { score: 90, status: 'verified', findings: [] },
+      },
+    ]
+    const baseRes = {
+      id: 'res-1',
+      status: 'proposed',
+      approvalStatus: 'none',
+      replacement: 'function calculate(x) { return x; }',
+    }
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ success: true, data: sugWithCode, meta: { total: 1, failed: 0 } }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions') && !urlStr.includes('/preview')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [baseRes] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: {} }) })
+    })
+
+    const { container } = render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /Edit Before Approving/i }))
+    const textarea = container.querySelector('textarea.resolution-edit-area')
+    fireEvent.change(textarea, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: /Preview Edited Patch/i }))
+
+    expect(await screen.findByText(/Edited replacement cannot be empty/i)).toBeInTheDocument()
+    expect(screen.getByText('Not verified')).toBeInTheDocument()
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/preview'),
+      expect.anything()
+    )
+  })
+
+  it('formats Go time.Duration nanoseconds accurately', () => {
+    expect(formatDuration(0)).toBe('—')
+    expect(formatDuration(500_000)).toBe('<1 ms')
+    expect(formatDuration(25_000_000)).toBe('25 ms')
+    expect(formatDuration(2_500_000_000)).toBe('2.50 s')
+  })
+})
