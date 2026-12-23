@@ -191,4 +191,10 @@ func TestReanchorAfterRollback_MultiAndSingleRegion(t *testing.T) {
 	if dupRB.OK {
 		t.Fatalf("expected ambiguous duplicate rollback re-anchor to fail")
 	}
+
+	// Already-matching pre-apply snapshot (when apply skipped re-anchor) returns OK with identity mapping.
+	unchangedRB := ReanchorAfterRollback(full, []byte(threeRegionFile), appliedRegion)
+	if !unchangedRB.OK || unchangedRB.RestoredRegionID != "0" || unchangedRB.MappedRegionIDs["1"] != "1" || unchangedRB.MappedRegionIDs["2"] != "2" {
+		t.Fatalf("expected identity rollback re-anchor for unchanged snapshot, got %+v", unchangedRB)
+	}
 }

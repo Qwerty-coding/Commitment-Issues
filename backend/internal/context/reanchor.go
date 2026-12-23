@@ -182,6 +182,33 @@ func ReanchorAfterRollback(prev FileAnalysis, restoredContent []byte, restoredRe
 	}
 
 	newRegions := git.ParseConflictRegions(string(restoredContent)).Regions
+	restoredHash := fileutil.HashContent(restoredContent)
+	restoredSig := regionSignature(restoredRegion)
+
+	// If apply left the pre-apply snapshot intact (e.g. apply-time re-anchor
+	// declined), the stored analysis already matches the restored file.
+	if prev.ContentHash != "" && prev.ContentHash == restoredHash && len(newRegions) == len(prev.ConflictRegions) {
+		matches := make([]int, 0, 1)
+		for i, r := range newRegions {
+			if regionSignature(r) == restoredSig {
+				matches = append(matches, i)
+			}
+		}
+		if len(matches) != 1 {
+			return res
+		}
+		mapped := make(map[string]string, len(prev.ConflictRegions))
+		for _, old := range prev.ConflictRegions {
+			id := fmt.Sprintf("%d", old.Index)
+			mapped[id] = id
+		}
+		res.Analysis = prev
+		res.MappedRegionIDs = mapped
+		res.RestoredRegionID = fmt.Sprintf("%d", newRegions[matches[0]].Index)
+		res.OK = true
+		return res
+	}
+
 	if len(newRegions) != len(prev.ConflictRegions)+1 {
 		return res
 	}
@@ -192,7 +219,6 @@ func ReanchorAfterRollback(prev FileAnalysis, restoredContent []byte, restoredRe
 		newBySig[sig] = append(newBySig[sig], i)
 	}
 
-	restoredSig := regionSignature(restoredRegion)
 	restoredMatches := newBySig[restoredSig]
 	if len(restoredMatches) != 1 {
 		return res

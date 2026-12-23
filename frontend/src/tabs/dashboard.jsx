@@ -226,8 +226,12 @@ function Dashboard() {
               <span className="overview-mono">{repoName || 'Repository'}</span>
               <span className="overview-muted"> · </span>
               <span className="overview-mono">{currentBranch || 'unknown'}</span>
-              <span className="overview-muted"> → </span>
-              <span className="overview-mono">{incomingBranch || 'incoming'}</span>
+              {incomingBranch && incomingBranch !== 'unknown' && (
+                <>
+                  <span className="overview-muted"> → </span>
+                  <span className="overview-mono">{incomingBranch}</span>
+                </>
+              )}
             </p>
           </div>
 
@@ -284,7 +288,7 @@ function Dashboard() {
                       <tr>
                         <th>File</th>
                         <th>Applied</th>
-                        <th>Changes</th>
+                        <th title="AST changes on ours / theirs">Ours / Theirs</th>
                         <th>Status</th>
                         <th className="overview-col-action">Action</th>
                       </tr>

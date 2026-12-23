@@ -9,7 +9,7 @@ beforeEach(() => {
     if (u.includes('/api/repository')) {
       return Promise.resolve({
         ok: true,
-        json: async () => ({ success: true, data: { name: 'demo', currentBranch: 'main', incomingBranch: 'feat' } }),
+        json: async () => ({ success: true, data: { name: 'demo', currentBranch: 'main', incomingBranch: 'unknown' } }),
       })
     }
     return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
@@ -29,6 +29,7 @@ describe('Dashboard / Overview', () => {
     )
     await waitFor(() => expect(screen.getByText('Merge Analysis Overview')).toBeInTheDocument())
     expect(screen.queryByText(/Mahak/)).toBeNull()
+    expect(screen.queryByText(/unknown/i)).not.toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u)
     expect(screen.getByRole('link', { name: 'Open Compare' })).toHaveAttribute('href', '/compare')
   })
@@ -124,6 +125,7 @@ describe('Dashboard / Overview', () => {
     const summary = screen.getByLabelText('Merge summary')
     expect(within(summary).getByText('1 / 2')).toBeInTheDocument()
     const filesTable = screen.getByLabelText('Conflicted files')
+    expect(within(filesTable).getByText('Ours / Theirs')).toBeInTheDocument()
     expect(within(filesTable).getAllByText('1 / 2')).toHaveLength(2)
     expect(screen.getByRole('link', { name: 'Open' })).toHaveAttribute(
       'href',
