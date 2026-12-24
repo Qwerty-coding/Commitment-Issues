@@ -12,6 +12,7 @@ import {
   getConflictDisplayName,
   getItemKey,
   getRegionSides,
+  getSuggestionErrorMessage,
   isCodeEditedFromVerified,
   isItemApplied,
   matchesStatusFilter,
@@ -335,7 +336,7 @@ function Resolve({
           setSuggestionsStatus({
             key: requestKey,
             state: 'error',
-            error: { message: err.message, code: err.code || '' },
+            error: { message: err.message, code: err.code || '', provider: err.provider || '' },
           })
           setError(null)
           setLoadedKey(requestKey)
@@ -344,7 +345,7 @@ function Resolve({
           setResolutionsMap({})
           setAnalysisList([])
           setSuggestionsStatus({ key: requestKey, state: 'error', error: null })
-          setError({ message: finalErr.message, code: finalErr.code || '' })
+          setError({ message: finalErr.message, code: finalErr.code || '', provider: finalErr.provider || '' })
           setLoadedKey(requestKey)
         }
       })
@@ -1012,39 +1013,19 @@ function Resolve({
     }
     return (
       <div className="resolve-state-page">
-        {providerUnavailable ? (
-          <div className="resolve-state-box resolve-state-warning" role="alert">
-            <h2>
-              {error.code === 'PROVIDER_UNAVAILABLE'
-                ? 'AI is offline. Start Ollama, then Retry.'
-                : 'AI provider is unavailable. Check configuration, then Retry.'}
-            </h2>
-            <details className="resolve-error-details">
-              <summary>Technical details</summary>
-              <p className="resolve-state-detail">{formatErrorDetail(error.code, error.message)}</p>
-            </details>
-            <button type="button" className="resolve-btn" onClick={retry}>
-              Retry
-            </button>
-          </div>
-        ) : error.code === 'TIMEOUT' ? (
-          <div className="resolve-state-box resolve-state-warning" role="alert">
-            <h2>Request Timed Out</h2>
-            <p>The suggestion request exceeded the configured deadline.</p>
-            <p className="resolve-state-detail">{error.message}</p>
-            <button type="button" className="resolve-btn" onClick={retry}>
-              Retry
-            </button>
-          </div>
-        ) : (
-          <div className="resolve-state-box resolve-state-error" role="alert">
-            <h2>Error Loading Suggestions</h2>
-            <p>{error.message}</p>
-            <button type="button" className="resolve-btn" onClick={retry}>
-              Retry
-            </button>
-          </div>
-        )}
+        <div
+          className={`resolve-state-box ${providerUnavailable || error.code === 'TIMEOUT' ? 'resolve-state-warning' : 'resolve-state-error'}`}
+          role="alert"
+        >
+          <h2>{getSuggestionErrorMessage(error.code, error.message, error.provider || meta?.provider || '')}</h2>
+          <details className="resolve-error-details">
+            <summary>Technical details</summary>
+            <p className="resolve-state-detail">{formatErrorDetail(error.code, error.message)}</p>
+          </details>
+          <button type="button" className="resolve-btn" onClick={retry}>
+            Retry
+          </button>
+        </div>
       </div>
     )
   }
@@ -1225,11 +1206,11 @@ function Resolve({
         <div className="resolve-banner resolve-banner-warning" role="alert">
           <div className="resolve-banner-main">
             <span>
-              {suggestionsError.code === 'PROVIDER_UNAVAILABLE'
-                ? 'AI is offline. Start Ollama, then Retry.'
-                : PROVIDER_ERROR_CODES.has(suggestionsError.code)
-                  ? 'AI provider is unavailable. Check configuration, then Retry.'
-                  : 'Suggestions could not be loaded.'}
+              {getSuggestionErrorMessage(
+                suggestionsError.code,
+                suggestionsError.message,
+                suggestionsError.provider || meta?.provider || '',
+              )}
             </span>
             <details className="resolve-error-details">
               <summary>Technical details</summary>

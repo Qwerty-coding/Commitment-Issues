@@ -6,7 +6,9 @@ import Resolve from './resolve'
 import {
   computeChangedLines,
   formatDuration,
+  formatErrorDetail,
   getConflictDisplayName,
+  getSuggestionErrorMessage,
   mergeConflictsWithSuggestions,
 } from './resolveHelpers'
 
@@ -206,12 +208,78 @@ describe('Suggestions / Resolve Workspace', () => {
       </MemoryRouter>
     )
 
-    expect(await screen.findByText('AI is offline. Start Ollama, then Retry.')).toBeInTheDocument()
+    expect(await screen.findByText('AI provider is unreachable. Check the connection, then Retry.')).toBeInTheDocument()
     expect(screen.queryByText(/No suggestion available/i)).not.toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/dedup/i)
     const details = screen.getByText('Technical details').closest('details')
     expect(details.textContent).toContain('PROVIDER_UNAVAILABLE: connection refused')
     expect(details.textContent).not.toContain('PROVIDER_UNAVAILABLE: PROVIDER_UNAVAILABLE:')
+  })
+
+  it('shows provider-aware messages, specific config hints, full-page timeout toggle, and redacts API keys', async () => {
+    expect(getSuggestionErrorMessage('PROVIDER_UNAVAILABLE', 'Post http://127.0.0.1:11434/v1: refused', '')).toBe(
+      'AI is offline. Start Ollama, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('PROVIDER_UNAVAILABLE', 'connection reset', 'ollama')).toBe(
+      'AI is offline. Start Ollama, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('PROVIDER_UNAVAILABLE', 'dial tcp api.groq.com:443: refused', 'groq')).toBe(
+      'AI provider is unreachable. Check the connection, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('PROVIDER_UNAVAILABLE', 'Post https://generativelanguage.googleapis.com: refused', '')).toBe(
+      'AI provider is unreachable. Check the connection, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('PROVIDER_UNAVAILABLE', 'connection refused', '')).toBe(
+      'AI provider is unreachable. Check the connection, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('API_KEY_MISSING')).toBe(
+      'AI API key is missing. Set the key, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('MODEL_MISSING')).toBe(
+      'Configured AI model was not found. Check the model name, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('BASE_URL_INVALID')).toBe(
+      'AI base URL is invalid. Check the URL, then Retry.'
+    )
+    expect(getSuggestionErrorMessage('AI_CONFIG_INVALID')).toBe(
+      'AI provider configuration is invalid. Check configuration, then Retry.'
+    )
+
+    const redacted = formatErrorDetail(
+      'API_KEY_MISSING',
+      'API_KEY_MISSING: bad key AIzaSySecretKey1234567890 sk-abc123456789 gsk_xyz987654321 Bearer tok_secret ?key=querysecret',
+    )
+    expect(redacted).not.toContain('AIzaSySecretKey1234567890')
+    expect(redacted).not.toContain('sk-abc123456789')
+    expect(redacted).not.toContain('gsk_xyz987654321')
+    expect(redacted).not.toContain('tok_secret')
+    expect(redacted).not.toContain('querysecret')
+    expect(redacted).not.toContain('API_KEY_MISSING: API_KEY_MISSING:')
+
+    // Full-page TIMEOUT screen uses the same message helper and Technical details toggle.
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 504,
+      json: async () => ({
+        success: false,
+        error: {
+          code: 'TIMEOUT',
+          message: 'TIMEOUT: context deadline exceeded api_key=supersecret123',
+        },
+      }),
+    })
+
+    render(
+      <MemoryRouter>
+        <Suggestions />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText('AI request timed out. Try again or check the provider.')).toBeInTheDocument()
+    const details = screen.getByText('Technical details').closest('details')
+    expect(details).not.toHaveAttribute('open')
+    expect(details.textContent).not.toContain('supersecret123')
+    expect(details.textContent).not.toContain('TIMEOUT: TIMEOUT:')
   })
 
   it('renders Check score and findings checklist when provided', async () => {

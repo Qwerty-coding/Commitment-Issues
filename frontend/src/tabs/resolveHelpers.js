@@ -427,6 +427,17 @@ export function formatDuration(ns) {
   return `${(ms / 1000).toFixed(2)} s`
 }
 
+export function redactSecrets(text) {
+  if (!text) return ''
+  return String(text)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
+    .replace(/\b(AIza[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]')
+    .replace(/\b(gsk_[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
+    .replace(/([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|authorization|secret)\s*[:=]\s*["']?)[^\s"',;<>]+/gi, '$1[REDACTED]')
+}
+
 export function formatErrorDetail(code, message) {
   const cleanCode = String(code || '').trim()
   let cleanMsg = String(message || '').trim()
@@ -436,8 +447,39 @@ export function formatErrorDetail(code, message) {
       cleanMsg = cleanMsg.slice(prefix.length).trim()
     }
   }
-  if (cleanCode && cleanMsg) return `${cleanCode}: ${cleanMsg}`
-  return cleanCode || cleanMsg || 'Unknown error'
+  const safeMsg = redactSecrets(cleanMsg)
+  if (cleanCode && safeMsg) return `${cleanCode}: ${safeMsg}`
+  return cleanCode || safeMsg || 'Unknown error'
+}
+
+export function getSuggestionErrorMessage(code, message = '', provider = '') {
+  const cleanCode = String(code || '').trim()
+  const cleanProvider = String(provider || '').trim().toLowerCase()
+  const msg = String(message || '')
+
+  switch (cleanCode) {
+    case 'PROVIDER_UNAVAILABLE': {
+      const isOllama =
+        cleanProvider === 'ollama' ||
+        (cleanProvider === '' && /\bollama\b|\b11434\b/i.test(msg))
+      return isOllama
+        ? 'AI is offline. Start Ollama, then Retry.'
+        : 'AI provider is unreachable. Check the connection, then Retry.'
+    }
+    case 'API_KEY_MISSING':
+      return 'AI API key is missing. Set the key, then Retry.'
+    case 'MODEL_MISSING':
+      return 'Configured AI model was not found. Check the model name, then Retry.'
+    case 'BASE_URL_INVALID':
+      return 'AI base URL is invalid. Check the URL, then Retry.'
+    case 'AI_CONFIG_INVALID':
+    case 'PROVIDER_UNSUPPORTED':
+      return 'AI provider configuration is invalid. Check configuration, then Retry.'
+    case 'TIMEOUT':
+      return 'AI request timed out. Try again or check the provider.'
+    default:
+      return 'Suggestions could not be loaded.'
+  }
 }
 
 export function isItemApplied(currentStatus) {

@@ -9,8 +9,9 @@ body.resolve-active {
 .resolve-shell {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - var(--navbar-height, 56px));
-  max-height: calc(100vh - var(--navbar-height, 56px));
+  flex: 1 1 0;
+  height: 100%;
+  max-height: 100%;
   min-height: 0;
   min-width: 0;
   width: 100%;
@@ -134,7 +135,7 @@ body.resolve-active {
 /* Main 3-pane body */
 .resolve-body {
   display: flex;
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -147,7 +148,9 @@ body.resolve-active {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  height: 100%;
   min-height: 0;
+  overflow: hidden;
   background: var(--card-bg, #ffffff);
   border-right: 1px solid var(--card-border, #e1e4e8);
 }
@@ -918,16 +921,25 @@ body.resolve-active {
 /* Banners */
 .resolve-banner {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: wrap;
-  padding: 8px 12px;
+  flex-wrap: nowrap;
+  padding: 6px 12px;
   font-size: 14px;
   border-radius: 4px;
   border: 1px solid var(--card-border, #e1e4e8);
   background: var(--card-bg, #ffffff);
   flex-shrink: 0;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.resolve-shell > .resolve-banner {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
 }
 
 .resolve-banner-warning {
@@ -1335,13 +1347,18 @@ body.resolve-active {
 .resolve-banner-main {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  flex: 1 1 0;
   min-width: 0;
 }
 
 .resolve-error-details {
   font-size: 12.5px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
+}
+
+.resolve-state-box .resolve-error-details {
+  margin-bottom: 10px;
 }
 
 .resolve-error-details summary {
@@ -1353,6 +1370,8 @@ body.resolve-active {
 .resolve-error-details .resolve-state-detail {
   display: block;
   margin: 4px 0 0;
+  max-height: 64px;
+  overflow-y: auto;
 }
 
 @media (max-width: 1100px) {
