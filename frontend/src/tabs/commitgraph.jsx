@@ -1,277 +1,1120 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Link, useLocation } from 'react-router-dom'
 import { API_BASE, fetchJson, isAbort } from '../lib/api'
-import { Network, ArrowRight, Layers } from 'lucide-react'
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  ExternalLink,
+  Maximize2,
+  Network,
+  RotateCcw,
+} from 'lucide-react'
 import './commitgraph.css'
 
+const DEPTH_OPTIONS = [1, 2, 3]
+const CALLABLE_KINDS = new Set(['function', 'method', 'constructor'])
+const CONFLICT_STATUSES = new Set(['collision', 'conflict'])
+
+function normalizeNewlines(value) {
+  return String(value || '').replace(/\r\n/g, '\n')
+}
+
+function sanitizeGraphId(value) {
+  return String(value || '').replace(/[\\/:. ]/g, '_')
+}
+
+function parseNodeLabel(rawLabel, fallbackId) {
+  const label = String(rawLabel || fallbackId || '').trim()
+  const match = label.match(/^([^:]+):\s*(.+?)(?:\s+\(L(\d+)\))?$/)
+  if (match) {
+    return {
+      parsedKind: match[1].trim(),
+      displayName: match[2].trim(),
+      parsedLine: match[3] ? Number(match[3]) : 0,
+    }
+  }
+  return { parsedKind: '', displayName: label, parsedLine: 0 }
+}
+
+function normalizeStatusKey(status) {
+  const s = String(status || '').trim().toLowerCase()
+  if (s === 'collision' || s === 'conflict') return 'conflict'
+  if (s === 'added') return 'added'
+  if (s === 'updated') return 'updated'
+  if (s === 'deleted') return 'deleted'
+  if (s === 'unchanged' || s === 'synced') return 'unchanged'
+  return s || 'unknown'
+}
+
+function formatStatusLabel(statusKey) {
+  switch (statusKey) {
+    case 'conflict':
+      return 'Conflict'
+    case 'added':
+      return 'Added'
+    case 'updated':
+      return 'Updated'
+    case 'deleted':
+      return 'Deleted'
+    case 'unchanged':
+      return 'Unchanged'
+    default:
+      return statusKey ? statusKey.charAt(0).toUpperCase() + statusKey.slice(1) : 'Unknown'
+  }
+}
+
+function isFileNode(rawNode) {
+  const kind = String(rawNode?.data?.kind || '').toLowerCase()
+  const status = String(rawNode?.data?.status || '').toLowerCase()
+  return kind === 'file' || status === 'file'
+}
+
+function buildGraphModel(rawGraph) {
+  const rawNodes = Array.isArray(rawGraph?.nodes) ? rawGraph.nodes : []
+  const rawEdges = Array.isArray(rawGraph?.edges) ? rawGraph.edges : []
+
+  const fileLabelById = new Map()
+  rawNodes.forEach((n) => {
+    if (isFileNode(n) && n.data?.id) {
+      fileLabelById.set(n.data.id, n.data.label || n.data.id)
+    }
+  })
+
+  const nodes = []
+  const nodeById = new Map()
+  rawNodes.forEach((n) => {
+    if (!n?.data?.id || isFileNode(n)) return
+    const { parsedKind, displayName, parsedLine } = parseNodeLabel(n.data.label, n.data.id)
+    const statusKey = normalizeStatusKey(n.data.status)
+    const kind = n.data.kind || parsedKind || 'Symbol'
+    const line = n.data.line || parsedLine || 0
+    const file = n.data.file || fileLabelById.get(n.data.parent) || ''
+    const node = {
+      id: n.data.id,
+      parentId: n.data.parent || '',
+      file,
+      rawLabel: n.data.label || n.data.id,
+      displayName,
+      kind,
+      kindLower: kind.toLowerCase(),
+      line,
+      rawStatus: n.data.status || '',
+      statusKey,
+      statusLabel: formatStatusLabel(statusKey),
+      isConflict: CONFLICT_STATUSES.has(String(n.data.status || '').toLowerCase()),
+      isCallable: CALLABLE_KINDS.has(kind.toLowerCase()),
+      baseCode: n.data.base_code || '',
+      ourCode: n.data.our_code || '',
+      theirCode: n.data.their_code || '',
+    }
+    nodes.push(node)
+    nodeById.set(node.id, node)
+  })
+
+  const incoming = new Map()
+  const outgoing = new Map()
+  const edges = []
+  const seenPairs = new Set()
+  const selfLoops = new Set()
+
+  rawEdges.forEach((e) => {
+    const src = e?.data?.source
+    const tgt = e?.data?.target
+    if (!src || !tgt || !nodeById.has(src) || !nodeById.has(tgt)) return
+    if (src === tgt) {
+      selfLoops.add(src)
+      return
+    }
+    const pairKey = `${src}\0${tgt}`
+    if (seenPairs.has(pairKey)) return
+    seenPairs.add(pairKey)
+    const edge = {
+      id: e.data.id || pairKey,
+      source: src,
+      target: tgt,
+      type: e.data.type || 'CALLS',
+    }
+    edges.push(edge)
+    if (!outgoing.has(src)) outgoing.set(src, [])
+    outgoing.get(src).push(tgt)
+    if (!incoming.has(tgt)) incoming.set(tgt, [])
+    incoming.get(tgt).push(src)
+  })
+
+  return { nodes, nodeById, edges, incoming, outgoing, selfLoops }
+}
+
+function findMatchingAnalysis(analysisList, file) {
+  if (!Array.isArray(analysisList) || !file) return null
+  return (
+    analysisList.find((a) => a?.file === file) ||
+    analysisList.find(
+      (a) => a?.file && (file.endsWith(`/${a.file}`) || a.file.endsWith(`/${file}`)),
+    ) ||
+    null
+  )
+}
+
+function buildElementIdentity(el) {
+  if (!el) return ''
+  if (!el.file && !el.scope && !el.signature) {
+    return `${el.kind}:${el.name}`
+  }
+  return `${el.file || ''}|${el.scope || ''}|${el.kind || ''}|${el.name || ''}|${el.signature || ''}`
+}
+
+function enrichNodeFromAnalysis(node, analysisList) {
+  const empty = {
+    scope: '',
+    signature: '',
+    endLine: 0,
+    astContent: '',
+    matchedCollision: null,
+    matchedRegion: null,
+    overlappingRegionCount: 0,
+    resolveHref: node?.file ? `/resolve?file=${encodeURIComponent(node.file)}` : '/resolve',
+    resolveExact: false,
+    resolveLabel: node?.isConflict ? 'Open in Resolve' : 'Open file in Resolve',
+  }
+  if (!node) return empty
+
+  const analysis = findMatchingAnalysis(analysisList, node.file)
+  if (!analysis) {
+    if (node.isConflict) {
+      const params = new URLSearchParams()
+      if (node.file) params.set('file', node.file)
+      if (node.displayName) params.set('collision', node.displayName)
+      return {
+        ...empty,
+        resolveHref: `/resolve?${params.toString()}`,
+        resolveExact: Boolean(node.file && node.displayName),
+      }
+    }
+    return empty
+  }
+
+  const astBuckets = [
+    analysis.ourAst || analysis.OurAST,
+    analysis.theirAst || analysis.TheirAST,
+    analysis.baseAst || analysis.BaseAST,
+  ]
+  const astElements = []
+  astBuckets.forEach((ast) => {
+    if (!ast) return
+    ;(ast.functions || []).forEach((el) => astElements.push(el))
+    ;(ast.variables || []).forEach((el) => astElements.push(el))
+  })
+
+  const matchById = (identity) => {
+    if (!identity) return false
+    const sanitized = sanitizeGraphId(identity)
+    return node.id.endsWith(`__${sanitized}`) || node.id === identity
+  }
+
+  const astMatch =
+    astElements.find((el) => matchById(buildElementIdentity(el))) ||
+    astElements.find(
+      (el) =>
+        el.name === node.displayName &&
+        String(el.kind || '').toLowerCase() === node.kindLower &&
+        node.line > 0 &&
+        el.line === node.line,
+    ) ||
+    astElements.find(
+      (el) =>
+        el.name === node.displayName &&
+        String(el.kind || '').toLowerCase() === node.kindLower,
+    ) ||
+    null
+
+  const collisions = Array.isArray(analysis?.smartDiff?.collisions)
+    ? analysis.smartDiff.collisions
+    : []
+  const matchedCollision =
+    collisions.find((c) => matchById(c.identity)) ||
+    collisions.find(
+      (c) =>
+        c.name === node.displayName &&
+        String(c.kind || '').toLowerCase() === node.kindLower &&
+        node.line > 0 &&
+        c.line === node.line,
+    ) ||
+    collisions.find(
+      (c) =>
+        c.name === node.displayName &&
+        String(c.kind || '').toLowerCase() === node.kindLower,
+    ) ||
+    null
+
+  const regions = Array.isArray(analysis?.conflictRegions) ? analysis.conflictRegions : []
+  const nodeStart = node.line || astMatch?.line || 0
+  const nodeEnd = astMatch?.endLine && astMatch.endLine >= nodeStart ? astMatch.endLine : nodeStart
+
+  const normOurs = normalizeNewlines(node.ourCode || astMatch?.content).trim()
+  const normTheirs = normalizeNewlines(node.theirCode).trim()
+  const normBase = normalizeNewlines(node.baseCode).trim()
+
+  const contentMatches = regions.filter((region) => {
+    const rOurs = normalizeNewlines(region.ours).trim()
+    const rTheirs = normalizeNewlines(region.theirs).trim()
+    const rBase = normalizeNewlines(region.base).trim()
+    const oursHit =
+      rOurs && normOurs && (normOurs.includes(rOurs) || rOurs.includes(normOurs))
+    const theirsHit =
+      rTheirs && normTheirs && (normTheirs.includes(rTheirs) || rTheirs.includes(normTheirs))
+    const baseHit =
+      rBase && normBase && (normBase.includes(rBase) || rBase.includes(normBase))
+    return Boolean(oursHit || theirsHit || baseHit)
+  })
+
+  const rangeMatches =
+    nodeStart > 0
+      ? regions.filter(
+          (region) =>
+            region.startLine > 0 &&
+            region.endLine >= region.startLine &&
+            region.startLine <= nodeEnd &&
+            region.endLine >= nodeStart,
+        )
+      : []
+
+  const candidateRegions = contentMatches.length > 0 ? contentMatches : rangeMatches
+  let matchedRegion = null
+  if (candidateRegions.length === 1) {
+    matchedRegion = candidateRegions[0]
+  } else if (candidateRegions.length > 1) {
+    matchedRegion = [...candidateRegions].sort((a, b) => {
+      const aDist = Math.abs((a.startLine || 0) - nodeStart)
+      const bDist = Math.abs((b.startLine || 0) - nodeStart)
+      if (aDist !== bDist) return aDist - bDist
+      return (a.index || 0) - (b.index || 0)
+    })[0]
+  }
+
+  let resolveHref = node.file ? `/resolve?file=${encodeURIComponent(node.file)}` : '/resolve'
+  let resolveExact = false
+  let resolveLabel = 'Open file in Resolve'
+
+  if (matchedRegion && (node.isConflict || matchedCollision)) {
+    resolveHref = `/resolve?file=${encodeURIComponent(analysis.file)}&region=${encodeURIComponent(String(matchedRegion.index))}`
+    resolveExact = true
+    resolveLabel = 'Open in Resolve'
+  } else if (matchedCollision) {
+    const colKey = matchedCollision.identity || matchedCollision.name
+    resolveHref = `/resolve?file=${encodeURIComponent(analysis.file)}&collision=${encodeURIComponent(colKey)}`
+    resolveExact = true
+    resolveLabel = 'Open in Resolve'
+  } else if (node.isConflict) {
+    const params = new URLSearchParams()
+    if (analysis.file) params.set('file', analysis.file)
+    if (node.displayName) params.set('collision', node.displayName)
+    resolveHref = `/resolve?${params.toString()}`
+    resolveExact = true
+    resolveLabel = 'Open in Resolve'
+  }
+
+  return {
+    scope: astMatch?.scope || '',
+    signature: astMatch?.signature || '',
+    endLine: astMatch?.endLine || 0,
+    astContent: astMatch?.content || '',
+    matchedCollision,
+    matchedRegion,
+    overlappingRegionCount: candidateRegions.length,
+    resolveHref,
+    resolveExact,
+    resolveLabel,
+  }
+}
+
+function collectDirectionalLayers(rootId, adjacency, maxDepth, nodeById) {
+  const levels = []
+  const visited = new Set([rootId])
+  let frontier = [rootId]
+
+  for (let depth = 1; depth <= maxDepth; depth++) {
+    const nextIds = []
+    frontier.forEach((id) => {
+      const neighbors = adjacency.get(id) || []
+      neighbors.forEach((neighborId) => {
+        if (visited.has(neighborId) || !nodeById.has(neighborId)) return
+        visited.add(neighborId)
+        nextIds.push(neighborId)
+      })
+    })
+    if (nextIds.length === 0) break
+    nextIds.sort((a, b) => {
+      const na = nodeById.get(a)
+      const nb = nodeById.get(b)
+      const nameCmp = na.displayName.localeCompare(nb.displayName)
+      if (nameCmp !== 0) return nameCmp
+      return na.id.localeCompare(nb.id)
+    })
+    levels.push({ depth, ids: nextIds })
+    frontier = nextIds
+  }
+
+  return levels
+}
+
+function pickInitialNodeId(model, queryParams) {
+  const requestedId = queryParams.get('id') || queryParams.get('node') || ''
+  const requestedFile = queryParams.get('file') || ''
+
+  if (requestedId && model.nodeById.has(requestedId)) {
+    return requestedId
+  }
+  if (requestedFile) {
+    const fileConflicts = model.nodes.filter(
+      (n) => n.isConflict && (n.file === requestedFile || n.file.endsWith(`/${requestedFile}`)),
+    )
+    const connected = fileConflicts.find(
+      (n) => (model.incoming.get(n.id)?.length || 0) + (model.outgoing.get(n.id)?.length || 0) > 0,
+    )
+    if (connected) return connected.id
+    if (fileConflicts.length > 0) return fileConflicts[0].id
+  }
+
+  const conflicts = model.nodes.filter((n) => n.isConflict)
+  const degree = (id) =>
+    (model.incoming.get(id)?.length || 0) + (model.outgoing.get(id)?.length || 0)
+
+  const connectedCallableConflict = conflicts.find((n) => n.isCallable && degree(n.id) > 0)
+  if (connectedCallableConflict) return connectedCallableConflict.id
+
+  const connectedConflict = conflicts.find((n) => degree(n.id) > 0)
+  if (connectedConflict) return connectedConflict.id
+
+  const callableConflict = conflicts.find((n) => n.isCallable)
+  if (callableConflict) return callableConflict.id
+
+  if (conflicts.length > 0) return conflicts[0].id
+
+  const connectedAny = model.nodes.find((n) => degree(n.id) > 0)
+  if (connectedAny) return connectedAny.id
+
+  return model.nodes[0]?.id || ''
+}
+
+function getAvailableCodeTabs(node, enrichment) {
+  const tabs = []
+  if (node?.ourCode) tabs.push({ key: 'ours', label: 'Ours', code: node.ourCode })
+  if (node?.theirCode) tabs.push({ key: 'theirs', label: 'Theirs', code: node.theirCode })
+  if (node?.baseCode) tabs.push({ key: 'base', label: 'Base', code: node.baseCode })
+  if (tabs.length === 0 && enrichment?.astContent) {
+    tabs.push({ key: 'current', label: 'Current', code: enrichment.astContent })
+  }
+  return tabs
+}
+
+function StatusBadge({ statusKey, label, size = 'sm' }) {
+  return (
+    <span className={`cg-status-badge cg-status-${statusKey} cg-status-${size}`}>
+      {label}
+    </span>
+  )
+}
+
 function Commitgraph() {
-  const [graph, setGraph] = useState(null)
+  const location = useLocation()
+  const [rawGraph, setRawGraph] = useState(null)
+  const [analysisList, setAnalysisList] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [filterQuery, setFilterQuery] = useState('')
-  const [focusedNodeId, setFocusedNodeId] = useState(null)
-  const [focusLoading, setFocusLoading] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [depth, setDepth] = useState(1)
+  const [selectedRootId, setSelectedRootId] = useState('')
+  const [inspectedId, setInspectedId] = useState('')
+  const [codeTab, setCodeTab] = useState('ours')
+  const [fitScale, setFitScale] = useState(1)
+  const [connectors, setConnectors] = useState({ width: 0, height: 0, paths: [] })
+
+  const stageRef = useRef(null)
+  const canvasRef = useRef(null)
+  const nodeRefs = useRef(new Map())
+
+  // Lock page scrolling while Graph is active so everything fits in the viewport.
+  useEffect(() => {
+    document.documentElement.classList.add('graph-active')
+    document.body.classList.add('graph-active')
+    return () => {
+      document.documentElement.classList.remove('graph-active')
+      document.body.classList.remove('graph-active')
+    }
+  }, [])
+
+  useEffect(() => {
+    const onRefresh = () => setReloadKey((k) => k + 1)
+    window.addEventListener('ci:refresh-analysis', onRefresh)
+    return () => window.removeEventListener('ci:refresh-analysis', onRefresh)
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
+    let active = true
 
-    fetchJson(`${API_BASE}/api/graph`, { signal: controller.signal })
-      .then((payload) => {
-        setGraph(payload.data)
-      })
-      .catch((err) => {
-        if (isAbort(err)) return
-        console.error('Error loading graph:', err)
-        setError(err.message)
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false)
-      })
+    Promise.allSettled([
+      fetchJson(`${API_BASE}/api/graph`, { signal: controller.signal }),
+      fetchJson(`${API_BASE}/api/analysis`, { signal: controller.signal }),
+    ]).then(([graphResult, analysisResult]) => {
+      if (!active || controller.signal.aborted) return
+      if (graphResult.status === 'fulfilled') {
+        setRawGraph(graphResult.value?.data || { nodes: [], edges: [] })
+        setError('')
+      } else if (!isAbort(graphResult.reason)) {
+        console.error('Error loading graph:', graphResult.reason)
+        setError(graphResult.reason?.message || 'Failed to load graph.')
+      }
 
-    return () => controller.abort()
-  }, [])
+      if (analysisResult.status === 'fulfilled' && analysisResult.value?.data) {
+        const raw = analysisResult.value.data
+        setAnalysisList(Array.isArray(raw) ? raw : [raw])
+      } else if (analysisResult.status === 'rejected' && !isAbort(analysisResult.reason)) {
+        console.warn('Could not load analysis metadata for Graph:', analysisResult.reason)
+        setAnalysisList([])
+      }
+      setLoading(false)
+    })
 
-  const handleFocusNode = async (nodeId) => {
-    if (focusedNodeId === nodeId) {
-      handleResetFocus()
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [reloadKey])
+
+  const model = useMemo(() => buildGraphModel(rawGraph), [rawGraph])
+
+  const initialNodeId = useMemo(
+    () => pickInitialNodeId(model, new URLSearchParams(location.search)),
+    [model, location.search],
+  )
+
+  const activeRootId = model.nodeById.has(selectedRootId) ? selectedRootId : initialNodeId
+  const activeInspectedId = model.nodeById.has(inspectedId) ? inspectedId : activeRootId
+
+  const selectorGroups = useMemo(() => {
+    const sortNodes = (a, b) => {
+      const fileCmp = a.file.localeCompare(b.file)
+      if (fileCmp !== 0) return fileCmp
+      if (a.isCallable !== b.isCallable) return a.isCallable ? -1 : 1
+      return a.displayName.localeCompare(b.displayName)
+    }
+    const conflicts = model.nodes.filter((n) => n.isConflict).sort(sortNodes)
+    const others = model.nodes.filter((n) => !n.isConflict).sort(sortNodes)
+    return { conflicts, others }
+  }, [model])
+
+  const neighborhood = useMemo(() => {
+    const center = model.nodeById.get(activeRootId) || null
+    if (!center) {
+      return {
+        center: null,
+        callerLevels: [],
+        calleeLevels: [],
+        visibleIds: new Set(),
+        visibleEdges: [],
+        directCallers: [],
+        directCallees: [],
+        hasConnections: false,
+        hasSelfLoop: false,
+      }
+    }
+
+    const callerLevels = collectDirectionalLayers(center.id, model.incoming, depth, model.nodeById)
+    const calleeLevels = collectDirectionalLayers(center.id, model.outgoing, depth, model.nodeById)
+
+    const visibleIds = new Set([center.id])
+    const rankById = new Map([[center.id, 0]])
+    callerLevels.forEach((lvl) => {
+      lvl.ids.forEach((id) => {
+        visibleIds.add(id)
+        rankById.set(id, -lvl.depth)
+      })
+    })
+    calleeLevels.forEach((lvl) => {
+      lvl.ids.forEach((id) => {
+        if (!visibleIds.has(id)) {
+          visibleIds.add(id)
+          rankById.set(id, lvl.depth)
+        }
+      })
+    })
+
+    const visibleEdges = model.edges.filter(
+      (e) => visibleIds.has(e.source) && visibleIds.has(e.target),
+    )
+    const directCallers = model.incoming.get(center.id) || []
+    const directCallees = model.outgoing.get(center.id) || []
+    const hasSelfLoop = model.selfLoops.has(center.id)
+    const hasConnections = directCallers.length > 0 || directCallees.length > 0 || hasSelfLoop
+
+    return {
+      center,
+      callerLevels,
+      calleeLevels,
+      visibleIds,
+      visibleEdges,
+      rankById,
+      directCallers,
+      directCallees,
+      hasConnections,
+      hasSelfLoop,
+    }
+  }, [model, activeRootId, depth])
+
+  const hasAnyConnectedNode = useMemo(
+    () => model.edges.length > 0 || model.selfLoops.size > 0,
+    [model],
+  )
+
+  const inspectedNode = model.nodeById.get(activeInspectedId) || neighborhood.center
+  const inspectedEnrichment = useMemo(
+    () => enrichNodeFromAnalysis(inspectedNode, analysisList),
+    [inspectedNode, analysisList],
+  )
+  const centerEnrichment = useMemo(
+    () => enrichNodeFromAnalysis(neighborhood.center, analysisList),
+    [neighborhood.center, analysisList],
+  )
+
+  const codeTabs = useMemo(
+    () => getAvailableCodeTabs(inspectedNode, inspectedEnrichment),
+    [inspectedNode, inspectedEnrichment],
+  )
+  const activeCodeTab = useMemo(
+    () => codeTabs.find((t) => t.key === codeTab) || codeTabs[0] || null,
+    [codeTabs, codeTab],
+  )
+
+  const inspectedDirectCallers = inspectedNode ? model.incoming.get(inspectedNode.id) || [] : []
+  const inspectedDirectCallees = inspectedNode ? model.outgoing.get(inspectedNode.id) || [] : []
+
+  const measureAndFit = useCallback(() => {
+    if (!neighborhood.hasConnections) return
+    const stageEl = stageRef.current
+    const canvasEl = canvasRef.current
+    if (!stageEl || !canvasEl) return
+
+    const stageW = stageEl.clientWidth
+    const stageH = stageEl.clientHeight
+    const naturalW = canvasEl.scrollWidth
+    const naturalH = canvasEl.scrollHeight
+
+    if (stageW > 0 && stageH > 0 && naturalW > 0 && naturalH > 0) {
+      const pad = 32
+      const nextScale = Math.min(1, (stageW - pad) / naturalW, (stageH - pad) / naturalH)
+      const clamped = Math.max(0.35, Number(nextScale.toFixed(3)))
+      setFitScale((prev) => (Math.abs(prev - clamped) < 0.005 ? prev : clamped))
+    }
+
+    const canvasRect = canvasEl.getBoundingClientRect()
+    if (canvasRect.width <= 0 || canvasRect.height <= 0) {
+      setConnectors({ width: 0, height: 0, paths: [] })
       return
     }
-    setFocusLoading(true)
-    setError('')
-    try {
-      const payload = await fetchJson(`${API_BASE}/api/graph/focus?id=${encodeURIComponent(nodeId)}`)
-      if (payload.data) {
-        setGraph(payload.data)
-        setFocusedNodeId(nodeId)
+    const scaleX = naturalW > 0 ? canvasRect.width / naturalW : 1
+    const scaleY = naturalH > 0 ? canvasRect.height / naturalH : 1
+
+    const paths = []
+    neighborhood.visibleEdges.forEach((edge) => {
+      const srcEl = nodeRefs.current.get(edge.source)
+      const tgtEl = nodeRefs.current.get(edge.target)
+      if (!srcEl || !tgtEl) return
+      const sRect = srcEl.getBoundingClientRect()
+      const tRect = tgtEl.getBoundingClientRect()
+      const srcRank = neighborhood.rankById?.get(edge.source) ?? 0
+      const tgtRank = neighborhood.rankById?.get(edge.target) ?? 0
+
+      let x1
+      let y1
+      let x2
+      let y2
+      let d
+      if (srcRank < tgtRank) {
+        x1 = (sRect.right - canvasRect.left) / scaleX
+        y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
+        x2 = (tRect.left - canvasRect.left) / scaleX
+        y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
+        const dx = Math.max(24, (x2 - x1) * 0.5)
+        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+      } else if (srcRank > tgtRank) {
+        // Back-edge (cycle): draw a subtle arc underneath/above toward the left.
+        x1 = (sRect.left - canvasRect.left) / scaleX
+        y1 = (sRect.bottom - canvasRect.top - 10) / scaleY
+        x2 = (tRect.right - canvasRect.left) / scaleX
+        y2 = (tRect.bottom - canvasRect.top - 10) / scaleY
+        const bend = Math.max(36, Math.abs(x1 - x2) * 0.25)
+        d = `M ${x1} ${y1} C ${x1 - bend} ${y1 + bend}, ${x2 + bend} ${y2 + bend}, ${x2} ${y2}`
+      } else {
+        x1 = (sRect.right - canvasRect.left) / scaleX
+        y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
+        x2 = (tRect.right - canvasRect.left) / scaleX
+        y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
+        d = `M ${x1} ${y1} C ${x1 + 32} ${y1}, ${x2 + 32} ${y2}, ${x2} ${y2}`
       }
-    } catch (err) {
-      console.error('Error focusing node:', err)
-      setError(`Failed to focus node ${nodeId}: ${err.message}`)
-    } finally {
-      setFocusLoading(false)
-    }
+
+      const touchesInspected =
+        edge.source === activeInspectedId || edge.target === activeInspectedId
+      paths.push({
+        id: edge.id,
+        d,
+        isCycle: srcRank >= tgtRank,
+        highlighted: touchesInspected,
+      })
+    })
+
+    setConnectors({ width: naturalW, height: naturalH, paths })
+  }, [neighborhood, activeInspectedId])
+
+  useLayoutEffect(() => {
+    measureAndFit()
+  }, [measureAndFit, fitScale])
+
+  useEffect(() => {
+    const stageEl = stageRef.current
+    if (!stageEl || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => measureAndFit())
+    observer.observe(stageEl)
+    return () => observer.disconnect()
+  }, [measureAndFit])
+
+  const handleSelectConflict = (nodeId) => {
+    setSelectedRootId(nodeId)
+    setInspectedId(nodeId)
   }
 
-  const handleResetFocus = async () => {
-    setFocusLoading(true)
-    setError('')
-    try {
-      const payload = await fetchJson(`${API_BASE}/api/graph`)
-      if (payload.data) {
-        setGraph(payload.data)
-        setFocusedNodeId(null)
-      }
-    } catch (err) {
-      console.error('Error reloading graph:', err)
-      setError(`Failed to reload graph: ${err.message}`)
-    } finally {
-      setFocusLoading(false)
-    }
+  const handleInspectNode = (nodeId) => {
+    setInspectedId(nodeId)
+  }
+
+  const handleCenterOnNode = (nodeId) => {
+    setSelectedRootId(nodeId)
+    setInspectedId(nodeId)
+  }
+
+  const setNodeRef = (id) => (el) => {
+    if (el) nodeRefs.current.set(id, el)
+    else nodeRefs.current.delete(id)
+  }
+
+  const renderNodeCard = (node, role) => {
+    const isInspected = node.id === activeInspectedId
+    const isCenter = role === 'center'
+    const callerCount = model.incoming.get(node.id)?.length || 0
+    const calleeCount = model.outgoing.get(node.id)?.length || 0
+    const accessibleLabel = `${node.displayName}, ${node.kind}, ${node.statusLabel}${node.line ? `, line ${node.line}` : ''}`
+
+    return (
+      <button
+        key={node.id}
+        ref={setNodeRef(node.id)}
+        type="button"
+        className={`cg-node-card cg-node-${role} cg-node-status-${node.statusKey}${isInspected ? ' is-inspected' : ''}`}
+        onClick={() => handleInspectNode(node.id)}
+        onDoubleClick={() => handleCenterOnNode(node.id)}
+        aria-pressed={isInspected}
+        aria-label={accessibleLabel}
+        title={isCenter ? node.rawLabel : `${node.rawLabel} — click to inspect, double-click to center`}
+      >
+        <div className="cg-node-top-row">
+          <span className="cg-kind-tag">{node.kind}</span>
+          <StatusBadge statusKey={node.statusKey} label={node.statusLabel} />
+        </div>
+        <div className="cg-node-name">{node.displayName}</div>
+        <div className="cg-node-meta">
+          {node.line > 0 && <span className="cg-mono">L{node.line}</span>}
+          {isCenter && (
+            <span>
+              {callerCount} {callerCount === 1 ? 'caller' : 'callers'} · {calleeCount}{' '}
+              {calleeCount === 1 ? 'callee' : 'callees'}
+            </span>
+          )}
+          {!isCenter && node.file && <span className="cg-node-file">{node.file}</span>}
+        </div>
+      </button>
+    )
   }
 
   if (loading) {
     return (
-      <div className="commitgraph-page">
-        <h2>Loading AST & Dependency Graph...</h2>
+      <div className="cg-page">
+        <div className="cg-state-card">
+          <Network size={20} aria-hidden="true" />
+          <h2>Loading Dependency Graph…</h2>
+        </div>
       </div>
     )
   }
 
   if (error) {
     return (
-      <div className="commitgraph-page">
-        <h2>Error loading graph: {error}</h2>
-      </div>
-    )
-  }
-
-  const renderEdgeList = () => {
-    if (!graph?.edges?.length) {
-      return null
-    }
-
-    const filteredEdges = filterQuery
-      ? graph.edges.filter(
-          (edge) =>
-            edge.data.source.toLowerCase().includes(filterQuery.toLowerCase()) ||
-            edge.data.target.toLowerCase().includes(filterQuery.toLowerCase())
-        )
-      : graph.edges
-
-    return (
-      <div className="edge-list-card">
-        <div className="edge-list-header">
-          <Layers size={18} />
-          <h2>Semantic Call Edges ({filteredEdges.length})</h2>
+      <div className="cg-page">
+        <div className="cg-state-card cg-state-error" role="alert">
+          <AlertCircle size={20} aria-hidden="true" />
+          <h2>Could not load graph</h2>
+          <p>{error}</p>
+          <button
+            type="button"
+            className="cg-btn"
+            onClick={() => {
+              setLoading(true)
+              setError('')
+              setReloadKey((k) => k + 1)
+            }}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+            Retry
+          </button>
         </div>
-        <ul className="edge-items">
-          {filteredEdges.map((edge) => (
-            <li key={edge.data.id} className="edge-item">
-              <span className="edge-source">{edge.data.source}</span>
-              <ArrowRight size={14} className="edge-arrow" />
-              <span className="edge-target">{edge.data.target}</span>
-              <span className="edge-type-badge">{edge.data.type || 'CALLS'}</span>
-            </li>
-          ))}
-        </ul>
       </div>
     )
   }
 
-  const renderGraphTree = () => {
-    if (!graph || !graph.nodes?.length) {
-      return <div className="no-graph">No graph data available.</div>
-    }
-
-    const rootNodes = focusedNodeId
-      ? graph.nodes.filter((node) => node.data.id === focusedNodeId)
-      : graph.nodes.filter((node) => node.data.status === 'file')
-    const childMap = {}
-
-    // 1. AST structural hierarchy (parent -> child)
-    graph.nodes.forEach((node) => {
-      const parentId = node.data.parent
-      if (parentId) {
-        childMap[parentId] = childMap[parentId] || []
-        if (!childMap[parentId].includes(node.data.id)) {
-          childMap[parentId].push(node.data.id)
-        }
-      }
-    })
-
-    // 2. Semantic CALLS edges
-    if (graph.edges) {
-      graph.edges.forEach((edge) => {
-        const source = edge.data.source
-        const target = edge.data.target
-        childMap[source] = childMap[source] || []
-        if (!childMap[source].includes(target)) {
-          childMap[source].push(target)
-        }
-      })
-    }
-
-    const nodeById = graph.nodes.reduce((acc, node) => {
-      acc[node.data.id] = node
-      return acc
-    }, {})
-
-    const renderFrom = (rendered, nodeId) => {
-      if (rendered.has(nodeId)) {
-        const seen = nodeById[nodeId]
-        return (
-          <li className="tree-node tree-node-cycle" key={`${nodeId}-cycle`}>
-            <div className="tree-label">
-              <div className="node-title">↻ {seen?.data.label || nodeId}</div>
-              <div className="node-meta">Cycle reference — already explored</div>
-            </div>
-          </li>
-        )
-      }
-      rendered.add(nodeId)
-
-      const node = nodeById[nodeId]
-      if (!node) return null
-
-      return (
-        <li className="tree-node" key={nodeId}>
-          <div className="tree-label">
-            <div className="node-header-row">
-              <span className="node-kind-tag">{node.data.kind || 'Symbol'}</span>
-              <span className="node-title">{node.data.label || node.data.id}</span>
-              <button
-                type="button"
-                className={`node-focus-btn ${focusedNodeId === node.data.id ? 'active' : ''}`}
-                onClick={() => handleFocusNode(node.data.id)}
-                title={focusedNodeId === node.data.id ? 'Click to reset view' : 'Focus on this symbol neighborhood'}
-              >
-                {focusedNodeId === node.data.id ? 'Focused' : 'Focus'}
-              </button>
-              <span className="node-status-badge">{node.data.status}</span>
-            </div>
-          </div>
-
-          <div className="tree-branch">
-            {node.data.base_code && (
-              <div className="tree-leaf"><strong>Base</strong><pre>{node.data.base_code}</pre></div>
-            )}
-            {node.data.our_code && (
-              <div className="tree-leaf"><strong>Ours</strong><pre>{node.data.our_code}</pre></div>
-            )}
-            {node.data.their_code && (
-              <div className="tree-leaf"><strong>Theirs</strong><pre>{node.data.their_code}</pre></div>
-            )}
-          </div>
-
-          {childMap[nodeId]?.length ? (
-            <ul className="tree-children">
-              {childMap[nodeId].map((childId) => renderFrom(rendered, childId))}
-            </ul>
-          ) : null}
-        </li>
-      )
-    }
-
-    const rendered = new Set()
-    const primaryRoots = rootNodes.length > 0 ? rootNodes : graph.nodes
-    const primaryTree = primaryRoots.map((node) => renderFrom(rendered, node.data.id))
-    const remainingNodes = graph.nodes
-      .filter((node) => !rendered.has(node.data.id))
-      .map((node) => renderFrom(rendered, node.data.id))
-
+  if (!neighborhood.center) {
     return (
-      <div className="graph-card">
-        <div className="graph-card-header">
-          <Network size={18} />
-          <h2>
-            {focusedNodeId
-              ? `Focused Neighborhood: ${focusedNodeId}`
-              : 'AST Structural Hierarchy & Scope Nodes'}
-          </h2>
+      <div className="cg-page">
+        <div className="cg-state-card">
+          <Network size={20} aria-hidden="true" />
+          <h2>No graph data available</h2>
+          <p>Run conflict analysis to populate the call graph.</p>
         </div>
-        <ul className="tree-view">
-          {primaryTree}
-          {remainingNodes}
-        </ul>
       </div>
     )
   }
+
+  const orderedCallerLevels = [...neighborhood.callerLevels].reverse()
+  const showFlow = neighborhood.hasConnections
+  const totalCallersShown = neighborhood.callerLevels.reduce((acc, l) => acc + l.ids.length, 0)
+  const totalCalleesShown = neighborhood.calleeLevels.reduce((acc, l) => acc + l.ids.length, 0)
 
   return (
-    <div className="commitgraph-page">
-      <div className="commitgraph-header">
-        <h1>AST & Dependency Graph</h1>
-        <p>Extracted symbol hierarchy, enclosing scopes, and semantic call dependencies across conflicted files.</p>
-        <div style={{ marginTop: 12 }}>
-          <input
-            type="text"
-            placeholder="Filter call edges by symbol..."
-            value={filterQuery}
-            onChange={(e) => setFilterQuery(e.target.value)}
-            style={{
-              padding: '8px 14px',
-              borderRadius: 10,
-              border: '1px solid #cbd5e1',
-              fontSize: 13,
-              width: 280,
-              maxWidth: '100%',
-            }}
-          />
+    <div className="cg-page">
+      <header className="cg-toolbar">
+        <div className="cg-toolbar-title">
+          <Network size={18} className="cg-brand-icon" aria-hidden="true" />
+          <h1>Dependency Graph</h1>
+          <label className="cg-selector-wrap">
+            <span className="cg-sr-only">Selected conflict or symbol</span>
+            <select
+              className="cg-selector"
+              aria-label="Selected conflict"
+              value={activeRootId}
+              onChange={(e) => handleSelectConflict(e.target.value)}
+            >
+              {selectorGroups.conflicts.length > 0 && (
+                <optgroup label="Conflicts">
+                  {selectorGroups.conflicts.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      [{n.statusLabel}] {n.displayName}
+                      {n.file ? ` — ${n.file}` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {selectorGroups.others.length > 0 && (
+                <optgroup label="Other symbols">
+                  {selectorGroups.others.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      [{n.statusLabel}] {n.displayName}
+                      {n.file ? ` — ${n.file}` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </label>
         </div>
-        {focusedNodeId && (
-          <div className="focus-banner">
-            <span>
-              Focusing on symbol: <strong>{focusedNodeId}</strong> (showing direct neighborhood)
-            </span>
-            <button type="button" onClick={handleResetFocus} disabled={focusLoading}>
-              {focusLoading ? 'Resetting...' : 'Reset View'}
-            </button>
-          </div>
-        )}
-      </div>
 
-      <div className="graph-layout">
-        {renderGraphTree()}
-        {renderEdgeList()}
+        <div className="cg-toolbar-controls">
+          <div className="cg-depth-control" role="group" aria-label="Call depth">
+            <span className="cg-control-label">Depth</span>
+            {DEPTH_OPTIONS.map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                className={`cg-depth-btn${depth === opt ? ' active' : ''}`}
+                aria-pressed={depth === opt}
+                onClick={() => setDepth(opt)}
+              >
+                {opt}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className="cg-btn"
+            onClick={measureAndFit}
+            title="Fit graph to screen"
+          >
+            <Maximize2 size={14} aria-hidden="true" />
+            <span>Fit ({Math.round(fitScale * 100)}%)</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="cg-workspace">
+        <section
+          ref={stageRef}
+          className="cg-stage"
+          role="region"
+          aria-label="Call flow graph"
+        >
+          {showFlow ? (
+            <div className="cg-stage-viewport">
+              <div
+                ref={canvasRef}
+                className="cg-canvas"
+                style={{ transform: `scale(${fitScale})` }}
+              >
+                {connectors.paths.length > 0 && (
+                  <svg
+                    className="cg-connectors"
+                    width={connectors.width}
+                    height={connectors.height}
+                    aria-hidden="true"
+                  >
+                    <defs>
+                      <marker
+                        id="cg-arrow"
+                        viewBox="0 0 10 10"
+                        refX="8"
+                        refY="5"
+                        markerWidth="6"
+                        markerHeight="6"
+                        orient="auto-start-reverse"
+                      >
+                        <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head" />
+                      </marker>
+                      <marker
+                        id="cg-arrow-active"
+                        viewBox="0 0 10 10"
+                        refX="8"
+                        refY="5"
+                        markerWidth="6"
+                        markerHeight="6"
+                        orient="auto-start-reverse"
+                      >
+                        <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head-active" />
+                      </marker>
+                    </defs>
+                    {connectors.paths.map((path) => (
+                      <path
+                        key={path.id}
+                        d={path.d}
+                        className={`cg-connector-path${path.isCycle ? ' is-cycle' : ''}${path.highlighted ? ' is-highlighted' : ''}`}
+                        markerEnd={path.highlighted ? 'url(#cg-arrow-active)' : 'url(#cg-arrow)'}
+                      />
+                    ))}
+                  </svg>
+                )}
+
+                <div className="cg-flow-grid">
+                  {/* Callers (left) */}
+                  <div className="cg-side-col cg-callers-col" aria-label="Callers">
+                    <div className="cg-col-header">
+                      <ArrowLeft size={13} aria-hidden="true" />
+                      <span>Callers ({totalCallersShown})</span>
+                    </div>
+                    {orderedCallerLevels.length > 0 ? (
+                      <div className="cg-depth-lanes">
+                        {orderedCallerLevels.map((lvl) => (
+                          <div key={`in-${lvl.depth}`} className="cg-lane">
+                            {depth > 1 && (
+                              <div className="cg-lane-label">Depth {lvl.depth}</div>
+                            )}
+                            {lvl.ids.map((id) =>
+                              renderNodeCard(model.nodeById.get(id), 'caller'),
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="cg-col-empty">No callers</div>
+                    )}
+                  </div>
+
+                  {/* Selected function (middle) */}
+                  <div className="cg-center-col" aria-label="Selected function">
+                    <div className="cg-col-header">
+                      <span>Selected</span>
+                    </div>
+                    {renderNodeCard(neighborhood.center, 'center')}
+                    {neighborhood.hasSelfLoop && (
+                      <div className="cg-self-loop-pill">Calls itself (recursive)</div>
+                    )}
+                  </div>
+
+                  {/* Callees (right) */}
+                  <div className="cg-side-col cg-callees-col" aria-label="Callees">
+                    <div className="cg-col-header">
+                      <span>Callees ({totalCalleesShown})</span>
+                      <ArrowRight size={13} aria-hidden="true" />
+                    </div>
+                    {neighborhood.calleeLevels.length > 0 ? (
+                      <div className="cg-depth-lanes">
+                        {neighborhood.calleeLevels.map((lvl) => (
+                          <div key={`out-${lvl.depth}`} className="cg-lane">
+                            {depth > 1 && (
+                              <div className="cg-lane-label">Depth {lvl.depth}</div>
+                            )}
+                            {lvl.ids.map((id) =>
+                              renderNodeCard(model.nodeById.get(id), 'callee'),
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="cg-col-empty">No callees</div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="cg-stage-empty">
+              <div ref={canvasRef} className="cg-empty-focus-wrap">
+                {renderNodeCard(neighborhood.center, 'center')}
+                <div className="cg-empty-callout" role="status">
+                  <h2>No callers or callees found</h2>
+                  <p>
+                    <strong>{neighborhood.center.displayName}</strong> has no resolved call
+                    connections in this graph.
+                    {hasAnyConnectedNode
+                      ? ' Choose another conflict from the selector above to inspect its call flow.'
+                      : ''}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="cg-stage-legend" aria-label="Status legend">
+            <StatusBadge statusKey="conflict" label="Conflict" />
+            <StatusBadge statusKey="added" label="Added" />
+            <StatusBadge statusKey="updated" label="Updated" />
+            <StatusBadge statusKey="deleted" label="Deleted" />
+            <StatusBadge statusKey="unchanged" label="Unchanged" />
+          </div>
+        </section>
+
+        <aside className="cg-side-panel" role="region" aria-label="Function details">
+          <div className="cg-panel-header">
+            <div className="cg-panel-badges">
+              <span className="cg-kind-tag">{inspectedNode.kind}</span>
+              <StatusBadge
+                statusKey={inspectedNode.statusKey}
+                label={inspectedNode.statusLabel}
+                size="md"
+              />
+            </div>
+            <h2>{inspectedNode.displayName}</h2>
+            {inspectedEnrichment.scope && (
+              <div className="cg-panel-sub cg-mono">{inspectedEnrichment.scope}</div>
+            )}
+          </div>
+
+          <div className="cg-panel-actions">
+            <Link
+              to={inspectedEnrichment.resolveHref}
+              className="cg-resolve-btn"
+            >
+              <span>{inspectedEnrichment.resolveLabel}</span>
+              <ExternalLink size={14} aria-hidden="true" />
+            </Link>
+
+            {inspectedNode.id !== neighborhood.center.id && (
+              <button
+                type="button"
+                className="cg-btn cg-btn-full"
+                onClick={() => handleCenterOnNode(inspectedNode.id)}
+              >
+                Center graph on this function
+              </button>
+            )}
+
+            {inspectedNode.id !== neighborhood.center.id && neighborhood.center.isConflict && (
+              <Link
+                to={centerEnrichment.resolveHref}
+                className="cg-secondary-link"
+              >
+                Open centered conflict ({neighborhood.center.displayName}) in Resolve
+              </Link>
+            )}
+          </div>
+
+          <dl className="cg-detail-list">
+            {inspectedNode.file && (
+              <div>
+                <dt>File</dt>
+                <dd className="cg-mono">{inspectedNode.file}</dd>
+              </div>
+            )}
+            {inspectedNode.line > 0 && (
+              <div>
+                <dt>Line</dt>
+                <dd className="cg-mono">
+                  {inspectedEnrichment.endLine > inspectedNode.line
+                    ? `${inspectedNode.line}–${inspectedEnrichment.endLine}`
+                    : inspectedNode.line}
+                </dd>
+              </div>
+            )}
+            {inspectedEnrichment.signature && (
+              <div>
+                <dt>Signature</dt>
+                <dd className="cg-mono">{inspectedEnrichment.signature}</dd>
+              </div>
+            )}
+            <div>
+              <dt>Direct calls</dt>
+              <dd>
+                {inspectedDirectCallers.length}{' '}
+                {inspectedDirectCallers.length === 1 ? 'caller' : 'callers'} ·{' '}
+                {inspectedDirectCallees.length}{' '}
+                {inspectedDirectCallees.length === 1 ? 'callee' : 'callees'}
+              </dd>
+            </div>
+            {inspectedEnrichment.matchedRegion && (
+              <div>
+                <dt>Conflict region</dt>
+                <dd>
+                  #{inspectedEnrichment.matchedRegion.index} (L
+                  {inspectedEnrichment.matchedRegion.startLine}–
+                  {inspectedEnrichment.matchedRegion.endLine})
+                  {inspectedEnrichment.overlappingRegionCount > 1
+                    ? ` (+${inspectedEnrichment.overlappingRegionCount - 1} more in scope)`
+                    : ''}
+                </dd>
+              </div>
+            )}
+          </dl>
+
+          {codeTabs.length > 0 ? (
+            <div className="cg-code-section">
+              <div className="cg-code-tabs" role="tablist" aria-label="Code versions">
+                {codeTabs.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCodeTab?.key === tab.key}
+                    className={`cg-code-tab${activeCodeTab?.key === tab.key ? ' active' : ''}`}
+                    onClick={() => setCodeTab(tab.key)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <pre className="cg-code-block">{activeCodeTab?.code}</pre>
+            </div>
+          ) : (
+            <div className="cg-code-missing">
+              No code snippet available for this symbol from the current API response.
+            </div>
+          )}
+        </aside>
       </div>
     </div>
   )
