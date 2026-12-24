@@ -6,7 +6,9 @@ import ResolveCodePane from '../components/ResolveCodePane'
 import ResolveInspector from '../components/ResolveInspector'
 import {
   PROVIDER_ERROR_CODES,
+  allowsEmptyDeletion,
   computeChangedLines,
+  findLatestRegionResolution,
   formatDuration,
   formatErrorDetail,
   getConflictDisplayName,
@@ -92,6 +94,7 @@ function Resolve({
   //              confirmRevert, confirmApply, editing, draft, undoStack,
   //              editedAfterApproval, scoreCleared, validationDetails, validationOpen } }
   const [actionState, setActionState] = useState({})
+  const [manualResByRegion, setManualResByRegion] = useState({})
   const [pendingRefresh, setPendingRefresh] = useState(null)
 
   // Lock page scrolling while Resolve is active so only inner panels scroll.
@@ -361,6 +364,7 @@ function Resolve({
     setError(null)
     setGlobalError(null)
     setActionState({})
+    setManualResByRegion({})
     setReloadKey((k) => k + 1)
   }, [])
 
@@ -378,16 +382,16 @@ function Resolve({
     }))
   }, [])
 
-  const applyDraftChange = (item, resId, nextCode, recordUndo = true) => {
-    if (!resId) return
-    const resolution = resolutionsMap[resId] || null
+  const applyDraftChange = (item, stateKey, resId, nextCode, recordUndo = true) => {
+    if (!stateKey) return
+    const resolution = resId ? resolutionsMap[resId] || null : null
     const originalSuggested = item?.resolution?.suggested_code ?? ''
     const storedReplacement = resolution?.replacement
     const wasApproved =
       resolution?.approvalStatus === 'approved' || resolution?.status === 'approved'
 
     setActionState((prev) => {
-      const existing = prev[resId] || {}
+      const existing = prev[stateKey] || {}
       const currentCode =
         existing.draft !== undefined
           ? existing.draft
@@ -399,12 +403,13 @@ function Resolve({
       const nextUndo = recordUndo ? [...prevUndo, currentCode] : prevUndo
       return {
         ...prev,
-        [resId]: {
+        [stateKey]: {
           ...existing,
           draft: nextCode,
           undoStack: nextUndo,
           diffOpen: false,
           confirmApply: false,
+          confirmEmpty: false,
           scoreCleared: true,
           editedAfterApproval: Boolean(existing.editedAfterApproval || wasApproved),
           error: null,
@@ -413,49 +418,123 @@ function Resolve({
     })
   }
 
-  const handlePreview = async (item, resId, editedCode) => {
-    if (!resId) return false
-    if (editedCode !== undefined && editedCode === '') {
-      setItemAction(resId, {
-        inFlight: null,
-        error: 'Edited replacement cannot be empty.',
-      })
-      return false
+  const handlePreview = async (item, resId, editedCode, options = {}) => {
+    const fallbackKey =
+      options.stateKey ||
+      resId ||
+      getItemKey(item, 0)
+    if (!item) return false
+    const currentRes = resId ? resolutionsMap[resId] || null : null
+    const targetCode =
+      editedCode !== undefined
+        ? editedCode
+        : (currentRes?.replacement ?? item?.resolution?.suggested_code ?? '')
+    const itemSides = getRegionSides(item, currentRes, analysisList)
+
+    if ((editedCode !== undefined || !resId) && String(targetCode).trim() === '') {
+      if (!allowsEmptyDeletion(itemSides)) {
+        setItemAction(fallbackKey, {
+          inFlight: null,
+          confirmEmpty: false,
+          error: 'Empty replacement is only supported when one side of the conflict is empty.',
+        })
+        return false
+      }
+      if (!options.confirmEmpty) {
+        setItemAction(fallbackKey, {
+          inFlight: null,
+          confirmEmpty: true,
+          error: null,
+        })
+        return false
+      }
     }
-    setItemAction(resId, { inFlight: 'preview', error: null })
+
+    setItemAction(fallbackKey, { inFlight: 'preview', error: null, confirmEmpty: false })
     try {
-      const resp = await fetch(`${API_BASE}/api/resolutions/${resId}/preview`, {
+      let targetResId = resId
+      let targetRevision = currentRes?.revision || item.revision || 0
+
+      // When no resolution exists yet (manual mode without AI), create one via
+      // the existing whole-region endpoint before previewing.
+      if (!targetResId) {
+        const regionId = item.regionId !== undefined && item.regionId !== '' ? String(item.regionId) : ''
+        if (!regionId) {
+          throw new Error('Cannot create a manual resolution without a conflict region ID.')
+        }
+        const priorForRegion = findLatestRegionResolution(resolutionsMap, item.file, regionId)
+        const requestedRev = item.revision || priorForRegion?.revision || 0
+        const createResp = await fetch(`${API_BASE}/api/resolutions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repositoryRoot: item.repository,
+            file: item.file,
+            regionId,
+            ...(requestedRev > 0 ? { revision: requestedRev } : {}),
+            replacement: targetCode,
+          }),
+        })
+        const createPayload = await createResp.json()
+        if (!createResp.ok || !createPayload?.success) {
+          throw new Error(createPayload?.error?.message || createPayload?.error?.code || 'Could not create manual resolution')
+        }
+        const createdRes = createPayload.data
+        targetResId = createdRes.id
+        targetRevision = createdRes.revision || targetRevision
+        setResolutionsMap((prev) => ({ ...prev, [targetResId]: createdRes }))
+        setManualResByRegion((prev) => ({ ...prev, [`${item.file}|${regionId}`]: targetResId }))
+
+        if (createdRes.status === 'manual_review') {
+          setActionState((prev) => {
+            const next = { ...prev }
+            delete next[fallbackKey]
+            next[targetResId] = { inFlight: null, error: null, confirmEmpty: false }
+            return next
+          })
+          return false
+        }
+      }
+
+      const resp = await fetch(`${API_BASE}/api/resolutions/${targetResId}/preview`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          resolutionId: resId,
+          resolutionId: targetResId,
           repositoryRoot: item.repository,
           file: item.file,
-          suggestionRevision: item.revision || 1,
-          ...(editedCode !== undefined ? { replacement: editedCode } : {}),
+          suggestionRevision: targetRevision || 1,
+          ...(editedCode !== undefined || !resId ? { replacement: targetCode } : {}),
         }),
       })
       const payload = await resp.json()
       if (!resp.ok || !payload?.success) {
         throw new Error(payload?.error?.message || payload?.error?.code || 'Preview failed')
       }
-      setResolutionsMap((prev) => ({ ...prev, [resId]: payload.data }))
-      setItemAction(resId, {
-        inFlight: null,
-        diffOpen: true,
-        error: null,
-        editing: false,
-        draft: undefined,
-        undoStack: [],
-        editedAfterApproval: false,
-        scoreCleared: false,
-        confirmApply: false,
-        proposedContent: payload.proposedContent || null,
-        regionResolutionIds: Array.isArray(payload.regionResolutionIds) ? payload.regionResolutionIds : null,
+      setResolutionsMap((prev) => ({ ...prev, [targetResId]: payload.data }))
+      setActionState((prev) => {
+        const next = { ...prev }
+        if (fallbackKey !== targetResId) delete next[fallbackKey]
+        next[targetResId] = {
+          ...(next[targetResId] || {}),
+          inFlight: null,
+          diffOpen: true,
+          error: null,
+          editing: false,
+          draft: undefined,
+          undoStack: [],
+          editedAfterApproval: false,
+          scoreCleared: false,
+          confirmApply: false,
+          confirmEmpty: false,
+          proposedContent: payload.proposedContent || null,
+          regionResolutionIds: Array.isArray(payload.regionResolutionIds) ? payload.regionResolutionIds : null,
+        }
+        return next
       })
       return true
     } catch (err) {
-      setItemAction(resId, { inFlight: null, error: err.message })
+      setItemAction(fallbackKey, { inFlight: null, error: err.message })
       return false
     }
   }
@@ -671,6 +750,12 @@ function Resolve({
       }
       const freshRes = payload.data
       setResolutionsMap((prev) => ({ ...prev, [freshRes.id]: freshRes }))
+      if (!item.id || freshRes.collisionKey === '') {
+        setManualResByRegion((prev) => ({
+          ...prev,
+          [`${item.file}|${freshRes.regionId ?? item.regionId ?? ''}`]: freshRes.id,
+        }))
+      }
       setSuggestions((prev) =>
         prev.map((sug) => (sug.id === item.id || sug.resolutionId === resId ? { ...sug, resolutionId: freshRes.id } : sug)),
       )
@@ -726,15 +811,38 @@ function Resolve({
     }
   }
 
-  // Merge all conflict regions from /api/analysis with /api/suggestions so no
-  // conflict is ever hidden due to deduping, failure, or missing suggestion.
-  const allConflicts = useMemo(
-    () =>
-      mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter, {
-        suggestionsLoading: suggestionsState === 'loading',
-      }),
-    [suggestions, analysisList, fileFilter, suggestionsState],
-  )
+  // Merge all conflict regions from /api/analysis with /api/suggestions and
+  // preserve any manual resolution created for a region without AI.
+  const allConflicts = useMemo(() => {
+    const merged = mergeConflictsWithSuggestions(suggestions, analysisList, fileFilter, {
+      suggestionsLoading: suggestionsState === 'loading',
+    })
+    return merged.map((item) => {
+      const regionKey =
+        item.regionId !== undefined && item.regionId !== '' ? `${item.file}|${item.regionId}` : ''
+      const manualId = regionKey ? manualResByRegion[regionKey] : ''
+      const manualRes =
+        manualId && resolutionsMap[manualId]
+          ? resolutionsMap[manualId]
+          : regionKey && (!item.resolutionId || item.status === 'failed' || item.status === 'no_suggestion')
+            ? findLatestRegionResolution(resolutionsMap, item.file, item.regionId, { manualOnly: true })
+            : null
+      if (!manualRes) return item
+      // Never let a later AI suggestion silently overwrite an active manual resolution.
+      const keepManual =
+        Boolean(manualId) ||
+        !item.resolutionId ||
+        item.status === 'failed' ||
+        item.status === 'no_suggestion'
+      if (!keepManual) return item
+      return {
+        ...item,
+        resolutionId: manualRes.id,
+        revision: manualRes.revision || item.revision,
+        status: manualRes.status || item.status,
+      }
+    })
+  }, [suggestions, analysisList, fileFilter, suggestionsState, manualResByRegion, resolutionsMap])
 
   const displayItems = useMemo(
     () =>
@@ -804,8 +912,9 @@ function Resolve({
   const selectedItem = activeEntry?.item || null
   const selectedDisplayName = activeEntry?.displayName || ''
   const selectedResId = selectedItem?.resolutionId || ''
+  const selectedStateKey = selectedResId || activeEntry?.key || ''
   const selectedResolution = selectedResId ? resolutionsMap[selectedResId] || null : null
-  const selectedActions = selectedResId ? actionState[selectedResId] || {} : {}
+  const selectedActions = selectedStateKey ? actionState[selectedStateKey] || {} : {}
 
   // Keep keyboard handler fresh synchronously before user events fire.
   const keyStateRef = useRef(null)
@@ -1052,9 +1161,11 @@ function Resolve({
   const isReverted = currentStatus === 'reverted'
   const isStale = currentStatus === 'stale'
   const isManualReview = currentStatus === 'manual_review' || selectedItem?.status === 'manual_review'
-  const isGenFailed = selectedItem?.status === 'failed'
-  const isNoSuggestion = selectedItem?.status === 'no_suggestion'
-  const isGenerating = selectedItem?.status === 'generating'
+  const isGenFailed = selectedItem?.status === 'failed' && !selectedResId
+  const isNoSuggestion = selectedItem?.status === 'no_suggestion' && !selectedResId
+  const isGenerating = selectedItem?.status === 'generating' && !selectedResId
+  const hasRegionId = selectedItem?.regionId !== undefined && selectedItem?.regionId !== ''
+  const showManualWorkspace = !isGenerating && (Boolean(selectedResId) || hasRegionId)
   const isValFailed =
     currentStatus === 'validation_failed' ||
     validationStatus === 'failed' ||
@@ -1096,10 +1207,7 @@ function Resolve({
   const lang = languageForFile(selectedItem?.file)
   const undoStack = selectedActions.undoStack || []
   const canEdit =
-    Boolean(selectedResId) &&
-    !isGenFailed &&
-    !isNoSuggestion &&
-    !isGenerating &&
+    showManualWorkspace &&
     !isApplied &&
     !isReverted &&
     !isStale &&
@@ -1535,7 +1643,7 @@ function Resolve({
                 <div className="resolve-split-container" ref={splitContainerRef}>
                   <div
                     className="resolve-split-top"
-                    style={{ flex: isGenFailed || isNoSuggestion || isGenerating ? '1 1 0' : `${evidenceRatio} 1 0` }}
+                    style={{ flex: !showManualWorkspace ? '1 1 0' : `${evidenceRatio} 1 0` }}
                   >
                     <div className="resolve-sbs-grid">
                       <div className="resolve-panel resolve-panel-ours resolve-fill-panel">
@@ -1582,7 +1690,7 @@ function Resolve({
                     </div>
                   </div>
 
-                  {!isGenFailed && !isNoSuggestion && !isGenerating && (
+                  {showManualWorkspace && (
                     <>
                       <div
                         className="resolve-splitter"
@@ -1733,7 +1841,7 @@ function Resolve({
                                   type="button"
                                   className="resolve-btn resolve-btn-sm"
                                   disabled={!canEdit || !sides.ours}
-                                  onClick={() => applyDraftChange(selectedItem, selectedResId, sides.ours)}
+                                  onClick={() => applyDraftChange(selectedItem, selectedStateKey, selectedResId, sides.ours)}
                                 >
                                   Use ours
                                 </button>
@@ -1741,7 +1849,7 @@ function Resolve({
                                   type="button"
                                   className="resolve-btn resolve-btn-sm"
                                   disabled={!canEdit || !sides.theirs}
-                                  onClick={() => applyDraftChange(selectedItem, selectedResId, sides.theirs)}
+                                  onClick={() => applyDraftChange(selectedItem, selectedStateKey, selectedResId, sides.theirs)}
                                 >
                                   Use theirs
                                 </button>
@@ -1750,7 +1858,7 @@ function Resolve({
                                     type="button"
                                     className="resolve-btn resolve-btn-sm"
                                     disabled={!canEdit}
-                                    onClick={() => applyDraftChange(selectedItem, selectedResId, originalSuggested)}
+                                    onClick={() => applyDraftChange(selectedItem, selectedStateKey, selectedResId, originalSuggested)}
                                   >
                                     Reset
                                   </button>
@@ -1762,11 +1870,12 @@ function Resolve({
                                   onClick={() => {
                                     if (undoStack.length === 0) return
                                     const prev = undoStack[undoStack.length - 1]
-                                    setItemAction(selectedResId, {
+                                    setItemAction(selectedStateKey, {
                                       draft: prev,
                                       undoStack: undoStack.slice(0, -1),
                                       diffOpen: false,
                                       confirmApply: false,
+                                      confirmEmpty: false,
                                     })
                                   }}
                                 >
@@ -1778,7 +1887,7 @@ function Resolve({
                                     className="resolve-btn resolve-btn-sm"
                                     disabled={Boolean(inFlight)}
                                     onClick={async () => {
-                                      await handlePreview(selectedItem, selectedResId, selectedActions.draft)
+                                      await handlePreview(selectedItem, selectedResId, selectedActions.draft, { stateKey: selectedStateKey })
                                     }}
                                   >
                                     Preview Edited Patch
@@ -1791,13 +1900,13 @@ function Resolve({
                                     onClick={() => {
                                       const opening = !selectedActions.editing
                                       if (opening) {
-                                        setItemAction(selectedResId, {
+                                        setItemAction(selectedStateKey, {
                                           editing: true,
                                           diffOpen: false,
                                           draft: selectedActions.draft ?? baselineCode,
                                         })
                                       } else {
-                                        setItemAction(selectedResId, {
+                                        setItemAction(selectedStateKey, {
                                           editing: false,
                                         })
                                       }
@@ -1815,7 +1924,7 @@ function Resolve({
                                 spellCheck={false}
                                 aria-label="Editable result code"
                                 value={effectiveCode}
-                                onChange={(e) => applyDraftChange(selectedItem, selectedResId, e.target.value)}
+                                onChange={(e) => applyDraftChange(selectedItem, selectedStateKey, selectedResId, e.target.value)}
                               />
                             ) : (
                               <pre className="resolve-result-pre">
@@ -1823,7 +1932,11 @@ function Resolve({
                                   code={effectiveCode}
                                   language={lang}
                                   wrap={wrapCode}
-                                  emptyText="No suggested code available."
+                                  emptyText={
+                                    selectedResId
+                                      ? 'No suggested code available.'
+                                      : 'Choose Use ours, Use theirs, or Edit to resolve manually.'
+                                  }
                                 />
                               </pre>
                             )}
@@ -1838,7 +1951,7 @@ function Resolve({
           </div>
 
           {/* Pinned action bar at the bottom of the workspace */}
-          {selectedItem && !isGenFailed && !isNoSuggestion && !isGenerating && selectedResId && (
+          {selectedItem && showManualWorkspace && (
             <footer className="resolve-action-bar" aria-label="Patch actions">
               <div className="resolve-stepper" aria-label="Patch safety workflow">
                 {[
@@ -1855,6 +1968,35 @@ function Resolve({
               </div>
 
               <div className="resolve-action-buttons">
+                {selectedActions.confirmEmpty && !isApplied && !isReverted && (
+                  <div className="resolve-revert-confirm">
+                    <span className="resolve-confirm-text">
+                      Delete all code in this conflict region?
+                    </span>
+                    <button
+                      type="button"
+                      className="resolve-btn resolve-btn-revert-confirm"
+                      disabled={Boolean(inFlight)}
+                      onClick={() =>
+                        handlePreview(selectedItem, selectedResId, selectedActions.draft ?? effectiveCode, {
+                          stateKey: selectedStateKey,
+                          confirmEmpty: true,
+                        })
+                      }
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      className="resolve-btn"
+                      disabled={Boolean(inFlight)}
+                      onClick={() => setItemAction(selectedStateKey, { confirmEmpty: false })}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
                 {selectedActions.confirmApply && !isApplied && !isReverted && (
                   <span className="resolve-confirm-text">
                     Press Enter again to apply this patch to your working tree.
@@ -1870,7 +2012,12 @@ function Resolve({
                       if (!hasUnsavedDraft && diffText && selectedActions.diffOpen) {
                         setItemAction(selectedResId, { diffOpen: false })
                       } else {
-                        handlePreview(selectedItem, selectedResId, hasUnsavedDraft ? selectedActions.draft : undefined)
+                        handlePreview(
+                          selectedItem,
+                          selectedResId,
+                          hasUnsavedDraft || !selectedResId ? effectiveCode : undefined,
+                          { stateKey: selectedStateKey },
+                        )
                       }
                     }}
                   >

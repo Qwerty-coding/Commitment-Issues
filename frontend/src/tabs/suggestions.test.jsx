@@ -1127,8 +1127,127 @@ describe('Suggestions / Resolve Workspace', () => {
     expect(await screen.findByText(/No suggestion available for this conflict/i)).toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/dedup/i)
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Explicitly Approve/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Apply Patch/i })).not.toBeInTheDocument()
+    // Manual resolution remains available without AI, starting unapproved at Preview.
+    expect(screen.getByRole('button', { name: /Use ours/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Use theirs/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Apply Patch/i })).toBeDisabled()
+  })
+
+  it('supports manual resolution when AI is offline and requires confirmation for empty deletion', async () => {
+    const analysisAddDel = [
+      {
+        file: 'conflicts/del.js',
+        repository: 'my-repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 1,
+            endLine: 5,
+            base: '',
+            ours: 'const removeMe = true;',
+            theirs: '',
+          },
+        ],
+        smartDiff: { collisions: [] },
+      },
+    ]
+
+    let createdBody = null
+    let previewedBody = null
+    const manualCreated = {
+      id: 'res-manual-1',
+      file: 'conflicts/del.js',
+      regionId: '0',
+      revision: 1,
+      status: 'proposed',
+      approvalStatus: 'none',
+      validationStatus: 'not_run',
+      replacement: 'const removeMe = true;',
+    }
+
+    globalThis.fetch = vi.fn((url, init) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: analysisAddDel }) })
+      }
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          json: async () => ({
+            success: false,
+            error: { code: 'PROVIDER_UNAVAILABLE', message: 'PROVIDER_UNAVAILABLE: connection refused' },
+          }),
+        })
+      }
+      if (urlStr.endsWith('/api/resolutions') && init?.method === 'POST') {
+        createdBody = JSON.parse(init.body)
+        return Promise.resolve({
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: { ...manualCreated, replacement: createdBody.replacement },
+          }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions/res-manual-1/preview')) {
+        previewedBody = JSON.parse(init.body)
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: {
+              ...manualCreated,
+              status: 'previewed',
+              replacement: previewedBody.replacement,
+              previewDiff: '@@ -1 +0,0 @@\n-const removeMe = true;',
+            },
+          }),
+        })
+      }
+      if (urlStr.includes('/api/resolutions/res-manual-1/approve')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: { ...manualCreated, status: 'approved', approvalStatus: 'approved', replacement: previewedBody.replacement },
+          }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    const { container } = render(
+      <MemoryRouter>
+        <Resolve />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText('AI provider is unreachable. Check the connection, then Retry.')).toBeInTheDocument()
+    expect(screen.getByText('Not verified')).toBeInTheDocument()
+
+    // Pick Use ours, then clear it to empty on a one-sided conflict — requires explicit confirmation.
+    fireEvent.click(screen.getByRole('button', { name: /Use ours/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Edit Before Approving/i }))
+    fireEvent.change(container.querySelector('textarea.resolution-edit-area'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: /Preview Diff/i }))
+    expect(await screen.findByText(/Delete all code in this conflict region/i)).toBeInTheDocument()
+    expect(createdBody).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete/i }))
+    await waitFor(() => {
+      expect(createdBody).toEqual({
+        repositoryRoot: 'my-repo',
+        file: 'conflicts/del.js',
+        regionId: '0',
+        replacement: '',
+      })
+      expect(previewedBody.replacement).toBe('')
+    })
+    expect(screen.getByRole('button', { name: /Explicitly Approve/i })).toBeEnabled()
+    expect(screen.getByText('Not verified')).toBeInTheDocument()
   })
 
   it('computes changed lines between Ours and Theirs when Base is empty, and against Base when present', () => {
@@ -1387,7 +1506,7 @@ describe('Suggestions / Resolve Workspace', () => {
     fireEvent.change(textarea, { target: { value: '' } })
     fireEvent.click(screen.getByRole('button', { name: /Preview Edited Patch/i }))
 
-    expect(await screen.findByText(/Edited replacement cannot be empty/i)).toBeInTheDocument()
+    expect(await screen.findByText(/Empty replacement is only supported when one side/i)).toBeInTheDocument()
     expect(screen.getByText('Not verified')).toBeInTheDocument()
     expect(globalThis.fetch).not.toHaveBeenCalledWith(
       expect.stringContaining('/preview'),

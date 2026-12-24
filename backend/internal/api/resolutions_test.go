@@ -1002,3 +1002,195 @@ func TestAPI_FullCycle_RealSample2(t *testing.T) {
 	}
 }
 
+func TestAPI_ManualResolution_FullFlowAndGuards(t *testing.T) {
+	// 1. Standard two-sided conflict: manual create -> preview -> approve -> apply -> revert.
+	content := "// top\n<<<<<<< ours\nfn_ours();\n=======\nfn_theirs();\n>>>>>>> theirs\n// bottom\n"
+	repo, run, handler, _ := setupTestServerWithConflict(t, "manual.js", content)
+
+	// Unsupported file type stays manual_review.
+	txtPath := filepath.Join(repo, "notes.txt")
+	if err := os.WriteFile(txtPath, []byte("<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	txtParsed := git.ParseConflictRegions("<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n")
+	txtData, _ := os.ReadFile(txtPath)
+	run.RegisterAnalysis(repo, promptcontext.FileAnalysis{
+		Repository:          repo,
+		File:                "notes.txt",
+		ContentHash:         fileutil.HashContent(txtData),
+		ConflictRegions:     txtParsed.Regions,
+		RegionContextHashes: map[string]string{},
+	})
+	recTxt := doPostJSON(t, handler, "/api/resolutions", map[string]any{
+		"repositoryRoot": repo,
+		"file":           "notes.txt",
+		"regionId":       "0",
+		"replacement":    "a",
+	})
+	if recTxt.Code != http.StatusCreated {
+		t.Fatalf("manual create for txt failed: %d %s", recTxt.Code, recTxt.Body.String())
+	}
+	var txtResp struct {
+		Data resolutions.Resolution `json:"data"`
+	}
+	_ = json.NewDecoder(recTxt.Body).Decode(&txtResp)
+	if txtResp.Data.Status != resolutions.StatusManualReview {
+		t.Errorf("expected unsupported .txt to stay manual_review, got %s", txtResp.Data.Status)
+	}
+
+	// Create manual proposal with revision 3 to confirm revision is inherited (never hardcoded to 1).
+	recCreate := doPostJSON(t, handler, "/api/resolutions", map[string]any{
+		"repositoryRoot": repo,
+		"file":           "manual.js",
+		"regionId":       "0",
+		"revision":       3,
+		"replacement":    "fn_ours();",
+	})
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("manual create failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var createResp struct {
+		Data resolutions.Resolution `json:"data"`
+	}
+	if err := json.NewDecoder(recCreate.Body).Decode(&createResp); err != nil {
+		t.Fatal(err)
+	}
+	r1 := createResp.Data
+	if r1.CollisionKey != "" || r1.ApprovalStatus != resolutions.ApprovalNone || r1.Revision != 3 {
+		t.Fatalf("unexpected manual resolution: %+v", r1)
+	}
+
+	// Empty replacement is rejected when both conflict sides are non-empty.
+	emptyStr := ""
+	recEmptyReject := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/preview", map[string]any{
+		"resolutionId":       r1.ID,
+		"repositoryRoot":     repo,
+		"file":               "manual.js",
+		"suggestionRevision": 3,
+		"replacement":        emptyStr,
+	})
+	if recEmptyReject.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 rejecting empty replacement on two-sided conflict, got %d: %s", recEmptyReject.Code, recEmptyReject.Body.String())
+	}
+
+	body := func(id string, rev int) map[string]any {
+		return map[string]any{
+			"resolutionId":       id,
+			"repositoryRoot":     repo,
+			"file":               "manual.js",
+			"suggestionRevision": rev,
+		}
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/preview", body(r1.ID, 3)); rec.Code != http.StatusOK {
+		t.Fatalf("manual preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/approve", body(r1.ID, 3)); rec.Code != http.StatusOK {
+		t.Fatalf("manual approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Returning an existing approved record with DIFFERENT code must reset approval.
+	recDiff := doPostJSON(t, handler, "/api/resolutions", map[string]any{
+		"repositoryRoot": repo,
+		"file":           "manual.js",
+		"regionId":       "0",
+		"replacement":    "fn_theirs();",
+	})
+	if recDiff.Code != http.StatusOK {
+		t.Fatalf("manual update failed: %d %s", recDiff.Code, recDiff.Body.String())
+	}
+	var diffResp struct {
+		Data resolutions.Resolution `json:"data"`
+	}
+	_ = json.NewDecoder(recDiff.Body).Decode(&diffResp)
+	if diffResp.Data.ID != r1.ID {
+		t.Fatalf("expected same active manual resolution ID, got %s vs %s", diffResp.Data.ID, r1.ID)
+	}
+	if diffResp.Data.ApprovalStatus != resolutions.ApprovalNone || !diffResp.Data.ApprovedAt.IsZero() || diffResp.Data.Status != resolutions.StatusProposed {
+		t.Fatalf("expected approval cleared for different code, got %+v", diffResp.Data)
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/apply", body(r1.ID, 3)); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 applying after replacement change cleared approval, got %d", rec.Code)
+	}
+
+	// Re-preview -> approve -> apply -> revert.
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/preview", body(r1.ID, 3)); rec.Code != http.StatusOK {
+		t.Fatalf("re-preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/approve", body(r1.ID, 3)); rec.Code != http.StatusOK {
+		t.Fatalf("re-approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/apply", body(r1.ID, 3)); rec.Code != http.StatusOK {
+		t.Fatalf("apply failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, handler, "/api/resolutions/"+r1.ID+"/revert", body(r1.ID, 3)); rec.Code != http.StatusOK {
+		t.Fatalf("revert failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Creating again without specifying revision inherits revision 3 (not hardcoded 1).
+	recAfterRev := doPostJSON(t, handler, "/api/resolutions", map[string]any{
+		"repositoryRoot": repo,
+		"file":           "manual.js",
+		"regionId":       "0",
+		"replacement":    "fn_ours();",
+	})
+	if recAfterRev.Code != http.StatusCreated {
+		t.Fatalf("post-revert manual create failed: %d %s", recAfterRev.Code, recAfterRev.Body.String())
+	}
+	var afterRevResp struct {
+		Data resolutions.Resolution `json:"data"`
+	}
+	_ = json.NewDecoder(recAfterRev.Body).Decode(&afterRevResp)
+	if afterRevResp.Data.ID == r1.ID || afterRevResp.Data.Revision != 3 || afterRevResp.Data.ApprovalStatus != resolutions.ApprovalNone {
+		t.Fatalf("expected fresh unapproved manual resolution inheriting revision 3, got %+v", afterRevResp.Data)
+	}
+
+	// 2. One-sided (add/delete) conflict: explicit empty replacement deletes the code.
+	delContent := "// top\n<<<<<<< ours\nfn_deleted();\n=======\n>>>>>>> theirs\n// bottom\n"
+	delRepo, _, delHandler, _ := setupTestServerWithConflict(t, "del.js", delContent)
+	recDelCreate := doPostJSON(t, delHandler, "/api/resolutions", map[string]any{
+		"repositoryRoot": delRepo,
+		"file":           "del.js",
+		"regionId":       "0",
+		"replacement":    "fn_deleted();",
+	})
+	if recDelCreate.Code != http.StatusCreated {
+		t.Fatalf("delete test create failed: %d %s", recDelCreate.Code, recDelCreate.Body.String())
+	}
+	var delCreateResp struct {
+		Data resolutions.Resolution `json:"data"`
+	}
+	_ = json.NewDecoder(recDelCreate.Body).Decode(&delCreateResp)
+	delID := delCreateResp.Data.ID
+
+	recDelPrev := doPostJSON(t, delHandler, "/api/resolutions/"+delID+"/preview", map[string]any{
+		"resolutionId":       delID,
+		"repositoryRoot":     delRepo,
+		"file":               "del.js",
+		"suggestionRevision": 1,
+		"replacement":        "",
+	})
+	if recDelPrev.Code != http.StatusOK {
+		t.Fatalf("empty preview on one-sided conflict failed: %d %s", recDelPrev.Code, recDelPrev.Body.String())
+	}
+	if rec := doPostJSON(t, delHandler, "/api/resolutions/"+delID+"/approve", map[string]any{
+		"resolutionId":       delID,
+		"repositoryRoot":     delRepo,
+		"file":               "del.js",
+		"suggestionRevision": 1,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("delete approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPostJSON(t, delHandler, "/api/resolutions/"+delID+"/apply", map[string]any{
+		"resolutionId":       delID,
+		"repositoryRoot":     delRepo,
+		"file":               "del.js",
+		"suggestionRevision": 1,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("delete apply failed: %d %s", rec.Code, rec.Body.String())
+	}
+	delDisk, _ := os.ReadFile(filepath.Join(delRepo, "del.js"))
+	if strings.Contains(string(delDisk), "fn_deleted();") || strings.Contains(string(delDisk), "<<<<<<<") {
+		t.Fatalf("expected fn_deleted() removed, got:\n%s", string(delDisk))
+	}
+}
+

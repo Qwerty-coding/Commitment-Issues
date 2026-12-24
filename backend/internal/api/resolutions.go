@@ -48,12 +48,11 @@ type mutationRequest struct {
 	SuggestionRevision int `json:"suggestionRevision"`
 	// ExpectedContentHash, when non-empty, must match the working-tree hash.
 	ExpectedContentHash string `json:"expectedContentHash,omitempty"`
-	// Replacement, when non-empty on /preview, overrides the stored AI
+	// Replacement, when provided (non-nil) on /preview, overrides the stored AI
 	// replacement with the user's hand-edited code before the diff is built.
-	// This powers the "Edit Before Approving" sandbox: the developer can fix a
-	// typo or add a parameter without rejecting the whole suggestion. The
-	// edited code is validated by the same syntax/mapping checks as AI output.
-	Replacement string `json:"replacement,omitempty"`
+	// Using a pointer distinguishes an explicit empty deletion ("") from an
+	// omitted field (nil).
+	Replacement *string `json:"replacement,omitempty"`
 }
 
 // resolutionResponse wraps a single resolution for API responses.
@@ -154,13 +153,13 @@ func registerResolutionHandlers(mux *http.ServeMux, run *runstate.Run) {
 // handleCreateResolution explicitly creates or proposes a resolution for an eligible suggestion or collision.
 func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstate.Run) {
 	var req struct {
-		SuggestionID   string `json:"suggestionId,omitempty"`
-		RepositoryRoot string `json:"repositoryRoot"`
-		File           string `json:"file"`
-		CollisionKey   string `json:"collisionKey,omitempty"`
-		Revision       int    `json:"revision,omitempty"`
-		RegionID       string `json:"regionId,omitempty"`
-		Replacement    string `json:"replacement,omitempty"`
+		SuggestionID   string  `json:"suggestionId,omitempty"`
+		RepositoryRoot string  `json:"repositoryRoot"`
+		File           string  `json:"file"`
+		CollisionKey   string  `json:"collisionKey,omitempty"`
+		Revision       int     `json:"revision,omitempty"`
+		RegionID       string  `json:"regionId,omitempty"`
+		Replacement    *string `json:"replacement,omitempty"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -193,19 +192,99 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		return
 	}
 
-	// If linked to an existing suggestion that already has a non-reverted
-	// resolution, return it. When the latest resolution is reverted, create a
-	// fresh unapproved proposal starting back at Preview.
-	var priorReverted *resolutions.Resolution
-	if req.SuggestionID != "" {
-		if existing, ok := run.FindResolutionBySuggestion(req.SuggestionID); ok {
-			if existing.Status != resolutions.StatusReverted {
-				writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: existing})
-				return
+	initStatus := resolutions.StatusProposed
+	if !parser.IsSupportedLanguage(req.File) || req.RegionID == "" {
+		initStatus = resolutions.StatusManualReview
+	}
+
+	// Track the latest existing resolution for this region (including reverted
+	// records) so we never hardcode revision 1 when a record already exists.
+	var latestRegionRes *resolutions.Resolution
+	if req.RegionID != "" {
+		for _, candidate := range run.ResolutionsFor(absRepo, req.File) {
+			if candidate.RegionID != req.RegionID {
+				continue
 			}
+			cp := candidate
+			if latestRegionRes == nil ||
+				cp.CreatedAt.After(latestRegionRes.CreatedAt) ||
+				(cp.CreatedAt.Equal(latestRegionRes.CreatedAt) && cp.ID > latestRegionRes.ID) {
+				latestRegionRes = &cp
+			}
+		}
+	}
+
+	// Look up an existing linked resolution (by suggestionId or, for manual
+	// whole-region proposals, by repo/file/regionId with empty collisionKey).
+	var (
+		existing    resolutions.Resolution
+		hasExisting bool
+	)
+	if req.SuggestionID != "" {
+		existing, hasExisting = run.FindResolutionBySuggestion(req.SuggestionID)
+	} else if req.RegionID != "" {
+		for _, candidate := range run.ResolutionsFor(absRepo, req.File) {
+			if candidate.RegionID != req.RegionID || candidate.CollisionKey != "" {
+				continue
+			}
+			if !hasExisting ||
+				candidate.CreatedAt.After(existing.CreatedAt) ||
+				(candidate.CreatedAt.Equal(existing.CreatedAt) && candidate.ID > existing.ID) {
+				existing = candidate
+				hasExisting = true
+			}
+		}
+	}
+
+	var priorReverted *resolutions.Resolution
+	if hasExisting {
+		if existing.Status == resolutions.StatusReverted {
 			cp := existing
 			priorReverted = &cp
+		} else if existing.Status == resolutions.StatusApplied || existing.Status == resolutions.StatusValidationFailed {
+			if req.Replacement != nil && *req.Replacement != existing.Replacement {
+				writeResolutionError(w, &safeguard.SafeError{
+					Code:    resolutions.CodeAlreadyApplied,
+					Message: "resolution is already applied",
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: existing})
+			return
+		} else {
+			// Returning an existing record must never keep its old approval when
+			// the requested replacement differs from the stored code.
+			if req.Replacement != nil && *req.Replacement != existing.Replacement {
+				prevStatus := existing.Status
+				existing.Replacement = *req.Replacement
+				existing.ApprovalStatus = resolutions.ApprovalNone
+				existing.ApprovedAt = time.Time{}
+				existing.PreviewDiff = ""
+				if !parser.IsSupportedLanguage(req.File) || existing.RegionID == "" {
+					existing.Status = resolutions.StatusManualReview
+				} else {
+					existing.Status = resolutions.StatusProposed
+				}
+				existing = run.SaveResolution(existing)
+				run.RecordResolutionEvent(resolutions.ResolutionEvent{
+					ResolutionID:   existing.ID,
+					RunID:          existing.RunID,
+					Repository:     existing.Repository,
+					File:           existing.File,
+					Actor:          resolutions.ActorUser,
+					Type:           resolutions.EventProposed,
+					PreviousStatus: prevStatus,
+					NewStatus:      existing.Status,
+				})
+			}
+			writeJSON(w, http.StatusOK, resolutionResponse{Success: true, Data: existing})
+			return
 		}
+	}
+
+	replacement := ""
+	if req.Replacement != nil {
+		replacement = *req.Replacement
 	}
 
 	if priorReverted != nil {
@@ -218,9 +297,17 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		if req.Revision <= 0 {
 			req.Revision = priorReverted.Revision
 		}
-		if req.Replacement == "" {
-			req.Replacement = priorReverted.Replacement
+		if req.Replacement == nil {
+			replacement = priorReverted.Replacement
 		}
+		if !parser.IsSupportedLanguage(req.File) || req.RegionID == "" {
+			initStatus = resolutions.StatusManualReview
+		} else {
+			initStatus = resolutions.StatusProposed
+		}
+	}
+
+	if req.RegionID != "" && (priorReverted != nil || req.SuggestionID == "") {
 		if _, wtErr := safeguard.VerifyWorkingTree(absPath, analysis, req.RegionID); wtErr != nil {
 			writeResolutionError(w, wtErr)
 			return
@@ -228,6 +315,9 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 	}
 
 	rev := req.Revision
+	if rev <= 0 && latestRegionRes != nil && latestRegionRes.Revision > 0 {
+		rev = latestRegionRes.Revision
+	}
 	if rev <= 0 {
 		rev = 1
 	}
@@ -237,14 +327,12 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		contextHash = analysis.RegionContextHashes[req.RegionID]
 	}
 
-	initStatus := resolutions.StatusProposed
-	if !parser.IsSupportedLanguage(req.File) || req.RegionID == "" {
-		initStatus = resolutions.StatusManualReview
-	}
-
 	createdAt := time.Now().UTC()
 	if priorReverted != nil && !createdAt.After(priorReverted.CreatedAt) {
 		createdAt = priorReverted.CreatedAt.Add(time.Nanosecond)
+	}
+	if latestRegionRes != nil && !createdAt.After(latestRegionRes.CreatedAt) {
+		createdAt = latestRegionRes.CreatedAt.Add(time.Nanosecond)
 	}
 
 	res := resolutions.Resolution{
@@ -256,7 +344,7 @@ func handleCreateResolution(w http.ResponseWriter, r *http.Request, run *runstat
 		CollisionKey:     req.CollisionKey,
 		Revision:         rev,
 		RegionID:         req.RegionID,
-		Replacement:      req.Replacement,
+		Replacement:      replacement,
 		ContentHash:      analysis.ContentHash,
 		ContextHash:      contextHash,
 		Status:           initStatus,
@@ -437,8 +525,8 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 	// validated by patch.Build exactly like AI output (syntax + region mapping)
 	// and only persisted if the build succeeds.
 	buildRes := res
-	if req.Replacement != "" {
-		buildRes.Replacement = req.Replacement
+	if req.Replacement != nil {
+		buildRes.Replacement = *req.Replacement
 	}
 
 	// Combine every collision that shares this conflict region. A region can
@@ -466,12 +554,12 @@ func handlePreview(w http.ResponseWriter, r *http.Request, run *runstate.Run, re
 	// to build the preview so it can be recomputed as siblings change.
 	// Changing the replacement invalidates any prior approval so apply cannot
 	// write unreviewed edits.
-	if req.Replacement != "" {
-		if req.Replacement != res.Replacement {
+	if req.Replacement != nil {
+		if *req.Replacement != res.Replacement {
 			res.ApprovalStatus = resolutions.ApprovalNone
 			res.ApprovedAt = time.Time{}
 		}
-		res.Replacement = req.Replacement
+		res.Replacement = *req.Replacement
 	}
 	prevStatus := res.Status
 	res.Status = resolutions.StatusPreviewed

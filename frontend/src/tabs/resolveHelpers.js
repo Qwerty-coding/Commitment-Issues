@@ -482,6 +482,28 @@ export function getSuggestionErrorMessage(code, message = '', provider = '') {
   }
 }
 
+export function allowsEmptyDeletion(sides) {
+  const hasOurs = Boolean(String(sides?.ours || '').trim())
+  const hasTheirs = Boolean(String(sides?.theirs || '').trim())
+  return hasOurs !== hasTheirs
+}
+
+export function findLatestRegionResolution(resolutionsMap, file, regionId, { manualOnly = false } = {}) {
+  if (!resolutionsMap || !file || regionId === undefined || regionId === '') return null
+  const targetRegion = String(regionId)
+  let best = null
+  for (const res of Object.values(resolutionsMap)) {
+    if (!res?.id || res.file !== file || String(res.regionId ?? '') !== targetRegion) continue
+    if (manualOnly && res.collisionKey) continue
+    const rTime = res.createdAt ? Date.parse(res.createdAt) : 0
+    const bTime = best?.createdAt ? Date.parse(best.createdAt) : 0
+    if (!best || rTime > bTime || (rTime === bTime && res.id > best.id)) {
+      best = res
+    }
+  }
+  return best
+}
+
 export function isItemApplied(currentStatus) {
   return currentStatus === 'applied' || currentStatus === 'validation_failed'
 }
