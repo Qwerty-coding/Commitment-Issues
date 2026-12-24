@@ -1194,3 +1194,151 @@ func TestAPI_ManualResolution_FullFlowAndGuards(t *testing.T) {
 	}
 }
 
+func TestPreviewApproveApplyRevert_PreservesLineEndingsOnEditedResult(t *testing.T) {
+	cases := []struct {
+		name           string
+		original       string
+		initialCode    string
+		editedCode     string
+		wantProposed   string
+		wantDiffSubstr string
+	}{
+		{
+			name: "CRLF file edited via LF textarea",
+			original: "// top\r\n" +
+				"<<<<<<< HEAD\r\n" +
+				"function calc() {\r\n" +
+				"  return 1;\r\n" +
+				"}\r\n" +
+				"=======\r\n" +
+				"function calc() {\r\n" +
+				"  return 2;\r\n" +
+				"}\r\n" +
+				">>>>>>> feature\r\n" +
+				"// end",
+			initialCode:    "function calc() {\r\n  return 1;\r\n}",
+			editedCode:     "function calc() {\n  return 1 + 2;\n}",
+			wantProposed:   "// top\r\nfunction calc() {\r\n  return 1 + 2;\r\n}\r\n// end",
+			wantDiffSubstr: "+  return 1 + 2;\r\n",
+		},
+		{
+			name: "LF file edited with CRLF replacement",
+			original: "// top\n" +
+				"<<<<<<< HEAD\n" +
+				"function calc() {\n" +
+				"  return 1;\n" +
+				"}\n" +
+				"=======\n" +
+				"function calc() {\n" +
+				"  return 2;\n" +
+				"}\n" +
+				">>>>>>> feature\n" +
+				"// end\n",
+			initialCode:    "function calc() {\n  return 1;\n}",
+			editedCode:     "function calc() {\r\n  return 1 + 2;\r\n}",
+			wantProposed:   "// top\nfunction calc() {\n  return 1 + 2;\n}\n// end\n",
+			wantDiffSubstr: "+  return 1 + 2;\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origBytes := []byte(tc.original)
+			repo, _, handler, _ := setupTestServerWithConflict(t, "eol.js", tc.original)
+
+			recCreate := doPostJSON(t, handler, "/api/resolutions", map[string]any{
+				"repositoryRoot": repo,
+				"file":           "eol.js",
+				"regionId":       "0",
+				"replacement":    tc.initialCode,
+			})
+			if recCreate.Code != http.StatusCreated {
+				t.Fatalf("create failed: %d %s", recCreate.Code, recCreate.Body.String())
+			}
+			var createResp struct {
+				Data resolutions.Resolution `json:"data"`
+			}
+			if err := json.NewDecoder(recCreate.Body).Decode(&createResp); err != nil {
+				t.Fatal(err)
+			}
+			resID := createResp.Data.ID
+
+			// Preview edited replacement.
+			recPrev := doPostJSON(t, handler, "/api/resolutions/"+resID+"/preview", map[string]any{
+				"resolutionId":       resID,
+				"repositoryRoot":     repo,
+				"file":               "eol.js",
+				"suggestionRevision": 1,
+				"replacement":        tc.editedCode,
+			})
+			if recPrev.Code != http.StatusOK {
+				t.Fatalf("preview failed: %d %s", recPrev.Code, recPrev.Body.String())
+			}
+			var prevResp struct {
+				ProposedContent string `json:"proposedContent"`
+				UnifiedDiff     string `json:"unifiedDiff"`
+			}
+			if err := json.NewDecoder(recPrev.Body).Decode(&prevResp); err != nil {
+				t.Fatal(err)
+			}
+			if prevResp.ProposedContent != tc.wantProposed {
+				t.Fatalf("preview proposedContent mismatch:\ngot:  %q\nwant: %q", prevResp.ProposedContent, tc.wantProposed)
+			}
+			if !strings.Contains(prevResp.UnifiedDiff, tc.wantDiffSubstr) {
+				t.Fatalf("preview diff missing %q:\n%q", tc.wantDiffSubstr, prevResp.UnifiedDiff)
+			}
+
+			// Approve and apply.
+			if rec := doPostJSON(t, handler, "/api/resolutions/"+resID+"/approve", map[string]any{
+				"resolutionId":       resID,
+				"repositoryRoot":     repo,
+				"file":               "eol.js",
+				"suggestionRevision": 1,
+			}); rec.Code != http.StatusOK {
+				t.Fatalf("approve failed: %d %s", rec.Code, rec.Body.String())
+			}
+			recApply := doPostJSON(t, handler, "/api/resolutions/"+resID+"/apply", map[string]any{
+				"resolutionId":       resID,
+				"repositoryRoot":     repo,
+				"file":               "eol.js",
+				"suggestionRevision": 1,
+			})
+			if recApply.Code != http.StatusOK {
+				t.Fatalf("apply failed: %d %s", recApply.Code, recApply.Body.String())
+			}
+			var applyResp struct {
+				PostApplyHash string `json:"postApplyHash"`
+			}
+			if err := json.NewDecoder(recApply.Body).Decode(&applyResp); err != nil {
+				t.Fatal(err)
+			}
+
+			diskPath := filepath.Join(repo, "eol.js")
+			appliedBytes, err := os.ReadFile(diskPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(appliedBytes, []byte(tc.wantProposed)) {
+				t.Fatalf("applied bytes mismatch:\ngot:  %q\nwant: %q", string(appliedBytes), tc.wantProposed)
+			}
+
+			// Revert restores exact original bytes.
+			if rec := doPostJSON(t, handler, "/api/resolutions/"+resID+"/revert", map[string]any{
+				"resolutionId":   resID,
+				"repositoryRoot": repo,
+				"file":           "eol.js",
+				"postApplyHash":  applyResp.PostApplyHash,
+			}); rec.Code != http.StatusOK {
+				t.Fatalf("revert failed: %d %s", rec.Code, rec.Body.String())
+			}
+			restoredBytes, err := os.ReadFile(diskPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(restoredBytes, origBytes) {
+				t.Fatalf("restored bytes mismatch:\ngot:  %q\nwant: %q", string(restoredBytes), string(origBytes))
+			}
+		})
+	}
+}
+

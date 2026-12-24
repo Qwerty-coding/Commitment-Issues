@@ -407,3 +407,196 @@ func TestBuild_UnsupportedLanguage_RequiresManualReview(t *testing.T) {
 	}
 }
 
+func TestBuild_PreservesCRLFLineEndings_WithLFReplacement(t *testing.T) {
+	content := "// header\r\n" +
+		"<<<<<<< HEAD\r\n" +
+		"function greet() {\r\n" +
+		"  return 'ours';\r\n" +
+		"}\r\n" +
+		"=======\r\n" +
+		"function greet() {\r\n" +
+		"  return 'theirs';\r\n" +
+		"}\r\n" +
+		">>>>>>> feature\r\n" +
+		"// footer\r\n"
+	analysis, data := setupAnalysis(t, content)
+
+	// Simulate an LF replacement (e.g. edited inside a browser <textarea>).
+	res := resolutions.Resolution{
+		ID:          "res-crlf-lf",
+		File:        "sample.js",
+		RegionID:    "0",
+		Replacement: "function greet() {\n  return 'edited';\n}",
+	}
+
+	result, err := Build(analysis, res, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := "// header\r\nfunction greet() {\r\n  return 'edited';\r\n}\r\n// footer\r\n"
+	if result.ProposedContent != want {
+		t.Fatalf("ProposedContent mismatch:\ngot:  %q\nwant: %q", result.ProposedContent, want)
+	}
+	if bareLF := strings.Count(result.ProposedContent, "\n") - strings.Count(result.ProposedContent, "\r\n"); bareLF != 0 {
+		t.Fatalf("expected 0 bare LF characters in CRLF file, got %d", bareLF)
+	}
+	if !strings.Contains(result.UnifiedDiff, "-  return 'ours';\r\n") ||
+		!strings.Contains(result.UnifiedDiff, "+  return 'edited';\r\n") {
+		t.Fatalf("expected diff to change only the edited line with CRLF preserved:\n%q", result.UnifiedDiff)
+	}
+	if !strings.Contains(result.UnifiedDiff, "\n function greet() {\r\n") {
+		t.Fatalf("expected ours function header to remain context:\n%q", result.UnifiedDiff)
+	}
+	if strings.Count(result.UnifiedDiff, "-function greet() {") != 1 ||
+		strings.Contains(result.UnifiedDiff, "+function greet() {") {
+		t.Fatalf("expected only theirs function header to be deleted, never re-added:\n%q", result.UnifiedDiff)
+	}
+}
+
+func TestBuild_PreservesCRLFLineEndings_NoTrailingNewlineAtEOF(t *testing.T) {
+	content := "// header\r\n" +
+		"<<<<<<< HEAD\r\n" +
+		"const a = 1;\r\n" +
+		"const b = 2;\r\n" +
+		"=======\r\n" +
+		"const a = 10;\r\n" +
+		">>>>>>> feature"
+	analysis, data := setupAnalysis(t, content)
+
+	res := resolutions.Resolution{
+		ID:          "res-crlf-eof",
+		File:        "sample.js",
+		RegionID:    "0",
+		Replacement: "const a = 1;\nconst b = 3;",
+	}
+
+	result, err := Build(analysis, res, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := "// header\r\nconst a = 1;\r\nconst b = 3;"
+	if result.ProposedContent != want {
+		t.Fatalf("ProposedContent mismatch:\ngot:  %q\nwant: %q", result.ProposedContent, want)
+	}
+}
+
+func TestBuild_PreservesCRLFLineEndings_EmptyDeletionAtEOFNoTrailingNewline(t *testing.T) {
+	content := "// header\r\n" +
+		"<<<<<<< HEAD\r\n" +
+		"=======\r\n" +
+		"const extra = 1;\r\n" +
+		">>>>>>> feature"
+	analysis, data := setupAnalysis(t, content)
+
+	res := resolutions.Resolution{
+		ID:          "res-crlf-del-eof",
+		File:        "sample.js",
+		RegionID:    "0",
+		Replacement: "",
+	}
+
+	result, err := Build(analysis, res, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := "// header"
+	if result.ProposedContent != want {
+		t.Fatalf("ProposedContent mismatch:\ngot:  %q\nwant: %q", result.ProposedContent, want)
+	}
+}
+
+func TestBuild_PreservesLFLineEndings_WithCRLFReplacement(t *testing.T) {
+	content := "// header\n" +
+		"<<<<<<< HEAD\n" +
+		"function greet() {\n" +
+		"  return 'ours';\n" +
+		"}\n" +
+		"=======\n" +
+		"function greet() {\n" +
+		"  return 'theirs';\n" +
+		"}\n" +
+		">>>>>>> feature\n" +
+		"// footer\n"
+	analysis, data := setupAnalysis(t, content)
+
+	res := resolutions.Resolution{
+		ID:          "res-lf-crlf",
+		File:        "sample.js",
+		RegionID:    "0",
+		Replacement: "function greet() {\r\n  return 'edited';\r\n}",
+	}
+
+	result, err := Build(analysis, res, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := "// header\nfunction greet() {\n  return 'edited';\n}\n// footer\n"
+	if result.ProposedContent != want {
+		t.Fatalf("ProposedContent mismatch:\ngot:  %q\nwant: %q", result.ProposedContent, want)
+	}
+	if strings.Contains(result.ProposedContent, "\r") {
+		t.Fatalf("expected no CR characters in LF file, got: %q", result.ProposedContent)
+	}
+}
+
+func TestBuild_PreservesCRLFLineEndings_WholeFunctionNormalized(t *testing.T) {
+	content := strings.Join([]string{
+		"function Calcular(a, b) {",
+		"	<<<<<<< HEAD",
+		"	return a + b;",
+		"	=======",
+		"	return a - b;",
+		"	>>>>>>> feature",
+		"}",
+		"module.exports = Calcular;",
+	}, "\r\n") + "\r\n"
+	analysis, data := setupAnalysis(t, content)
+
+	res := resolutions.Resolution{
+		ID:       "res-crlf-norm",
+		File:     "sample.js",
+		RegionID: "0",
+		Replacement: strings.Join([]string{
+			"function Calcular(a, b) {",
+			"	return a * b;",
+			"}",
+		}, "\n"),
+	}
+
+	result, err := Build(analysis, res, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := strings.Join([]string{
+		"function Calcular(a, b) {",
+		"	return a * b;",
+		"}",
+		"module.exports = Calcular;",
+	}, "\r\n") + "\r\n"
+	if result.ProposedContent != want {
+		t.Fatalf("ProposedContent mismatch:\ngot:  %q\nwant: %q", result.ProposedContent, want)
+	}
+}
+
+func TestBuild_RejectsWholeFileLFReplacementInCRLFFile(t *testing.T) {
+	content := "// header\r\n<<<<<<< HEAD\r\nconst a = 1;\r\n=======\r\nconst a = 2;\r\n>>>>>>> feature\r\n// footer\r\n"
+	analysis, data := setupAnalysis(t, content)
+
+	res := resolutions.Resolution{
+		ID:          "res-crlf-whole",
+		File:        "sample.js",
+		RegionID:    "0",
+		Replacement: strings.ReplaceAll(content, "\r\n", "\n"),
+	}
+
+	_, err := Build(analysis, res, data)
+	if err == nil {
+		t.Fatal("expected whole-file LF replacement on CRLF file to be rejected")
+	}
+}
+

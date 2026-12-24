@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -1094,6 +1095,111 @@ func TestRollbackWithDetails_ReanchorsAndPreservesSiblingApprovalAndEdit(t *test
 	}
 	if sibling.ApprovalStatus != resolutions.ApprovalApproved || sibling.Replacement != "fn1_custom_edit();" {
 		t.Errorf("sibling approval/edit lost: status=%s approval=%s replacement=%q", sibling.Status, sibling.ApprovalStatus, sibling.Replacement)
+	}
+}
+
+func TestApplyAndRollback_PreservesLineEndingsAndRestoresExactBytes(t *testing.T) {
+	cases := []struct {
+		name        string
+		original    string
+		replacement string
+		wantApplied string
+	}{
+		{
+			name: "CRLF file with edited LF replacement",
+			original: "// top\r\n" +
+				"<<<<<<< HEAD\r\n" +
+				"function run() {\r\n" +
+				"  return 1;\r\n" +
+				"}\r\n" +
+				"=======\r\n" +
+				"function run() {\r\n" +
+				"  return 2;\r\n" +
+				"}\r\n" +
+				">>>>>>> feature\r\n" +
+				"// bottom",
+			replacement: "function run() {\n  return 3;\n}",
+			wantApplied: "// top\r\nfunction run() {\r\n  return 3;\r\n}\r\n// bottom",
+		},
+		{
+			name: "LF file with CRLF replacement",
+			original: "// top\n" +
+				"<<<<<<< HEAD\n" +
+				"function run() {\n" +
+				"  return 1;\n" +
+				"}\n" +
+				"=======\n" +
+				"function run() {\n" +
+				"  return 2;\n" +
+				"}\n" +
+				">>>>>>> feature\n" +
+				"// bottom\n",
+			replacement: "function run() {\r\n  return 3;\r\n}",
+			wantApplied: "// top\nfunction run() {\n  return 3;\n}\n// bottom\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origBytes := []byte(tc.original)
+			repo, analysis := createTestRepoWithConflict(t, "file.js", tc.original)
+
+			run := runstate.NewRun()
+			res := resolutions.Resolution{
+				ID:             resolutions.NewID(),
+				SuggestionID:   "sug-eol",
+				RunID:          run.ID,
+				Repository:     repo,
+				File:           "file.js",
+				Revision:       1,
+				RegionID:       "0",
+				Base:           analysis.ConflictRegions[0].Base,
+				Ours:           analysis.ConflictRegions[0].Ours,
+				Theirs:         analysis.ConflictRegions[0].Theirs,
+				Replacement:    tc.replacement,
+				Status:         resolutions.StatusApproved,
+				ApprovalStatus: resolutions.ApprovalApproved,
+				ApprovedAt:     time.Now().UTC(),
+				CreatedAt:      time.Now().UTC(),
+			}
+			run.SaveResolution(res)
+
+			applyRes, err := Apply(context.Background(), run, analysis, ApplyRequest{
+				ResolutionID:       res.ID,
+				RepositoryRoot:     repo,
+				File:               "file.js",
+				SuggestionRevision: 1,
+			}, nil)
+			if err != nil {
+				t.Fatalf("Apply failed: %v", err)
+			}
+
+			diskPath := filepath.Join(repo, "file.js")
+			appliedBytes, err := os.ReadFile(diskPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(appliedBytes, []byte(tc.wantApplied)) {
+				t.Fatalf("applied bytes mismatch:\ngot:  %q\nwant: %q", string(appliedBytes), tc.wantApplied)
+			}
+
+			if _, err := Rollback(context.Background(), run, RollbackRequest{
+				ResolutionID:   res.ID,
+				RepositoryRoot: repo,
+				File:           "file.js",
+				PostApplyHash:  applyRes.PostApplyHash,
+			}); err != nil {
+				t.Fatalf("Rollback failed: %v", err)
+			}
+
+			restoredBytes, err := os.ReadFile(diskPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(restoredBytes, origBytes) {
+				t.Fatalf("restored bytes mismatch:\ngot:  %q\nwant: %q", string(restoredBytes), string(origBytes))
+			}
+		})
 	}
 }
 

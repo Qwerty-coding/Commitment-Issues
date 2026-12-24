@@ -249,7 +249,8 @@ func applyRegionReplacement(originalContent string, region git.ConflictRegion, r
 
 	// Reject whole-file replacements when file has content outside conflict region.
 	if len(lines) > (region.EndLine - region.StartLine + 1) {
-		if strings.TrimSpace(replacement) == strings.TrimSpace(originalContent) {
+		if strings.TrimSpace(strings.ReplaceAll(replacement, "\r\n", "\n")) ==
+			strings.TrimSpace(strings.ReplaceAll(originalContent, "\r\n", "\n")) {
 			return "", &PatchError{
 				Code:    resolutions.CodeInvalidPatch,
 				Message: "replacement is a whole-file replacement instead of targeting the conflict region",
@@ -287,19 +288,39 @@ func applyRegionReplacement(originalContent string, region git.ConflictRegion, r
 	// replacement before splicing (see above).
 	replacement = normalizeToConflictRegion(replacement, region, lines)
 
+	// Preserve the original region's line-ending style (CRLF stays CRLF, LF
+	// stays LF) even when the replacement arrives normalized by a browser
+	// textarea or another platform.
+	useCRLF := strings.HasSuffix(lines[region.StartLine-1], "\r")
+
 	// Build the result: prefix + replacement lines + suffix.
 	prefix := lines[:region.StartLine-1]
 	suffix := lines[region.EndLine:]
 
 	var replacementLines []string
 	if strings.TrimSpace(replacement) != "" {
-		replacementLines = strings.Split(replacement, "\n")
+		rawLines := strings.Split(replacement, "\n")
+		replacementLines = make([]string, len(rawLines))
+		for i, line := range rawLines {
+			clean := strings.TrimSuffix(line, "\r")
+			if useCRLF && (i < len(rawLines)-1 || len(suffix) > 0 || trailingNewline) {
+				replacementLines[i] = clean + "\r"
+			} else {
+				replacementLines[i] = clean
+			}
+		}
 	}
 
 	out := make([]string, 0, len(prefix)+len(replacementLines)+len(suffix))
 	out = append(out, prefix...)
 	out = append(out, replacementLines...)
 	out = append(out, suffix...)
+
+	// If an empty deletion removed a region at EOF with no trailing newline in
+	// a CRLF file, avoid leaving an orphaned bare "\r" on the new last line.
+	if useCRLF && len(replacementLines) == 0 && len(suffix) == 0 && !trailingNewline && len(out) > 0 {
+		out[len(out)-1] = strings.TrimSuffix(out[len(out)-1], "\r")
+	}
 
 	result := strings.Join(out, "\n")
 	if trailingNewline {
