@@ -1332,6 +1332,29 @@ body.resolve-active {
   overflow-wrap: anywhere;
 }
 
+.resolve-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.resolve-error-details {
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+
+.resolve-error-details summary {
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.resolve-error-details .resolve-state-detail {
+  display: block;
+  margin: 4px 0 0;
+}
+
 @media (max-width: 1100px) {
   .resolve-sbs-grid {
     grid-template-columns: 1fr;

@@ -427,6 +427,19 @@ export function formatDuration(ns) {
   return `${(ms / 1000).toFixed(2)} s`
 }
 
+export function formatErrorDetail(code, message) {
+  const cleanCode = String(code || '').trim()
+  let cleanMsg = String(message || '').trim()
+  if (cleanCode) {
+    const prefix = `${cleanCode}:`
+    while (cleanMsg.startsWith(prefix)) {
+      cleanMsg = cleanMsg.slice(prefix.length).trim()
+    }
+  }
+  if (cleanCode && cleanMsg) return `${cleanCode}: ${cleanMsg}`
+  return cleanCode || cleanMsg || 'Unknown error'
+}
+
 export function isItemApplied(currentStatus) {
   return currentStatus === 'applied' || currentStatus === 'validation_failed'
 }

@@ -244,7 +244,6 @@ function Dashboard() {
               <section className="overview-panel" aria-label="Conflicted files">
                 <div className="overview-panel-header">
                   <h2>Conflicted files</h2>
-                  <span className="overview-panel-count">{overview.fileRows.length} {overview.fileRows.length === 1 ? 'file' : 'files'}</span>
                 </div>
                 <div className="overview-table-wrap">
                   <table className="overview-table">
@@ -266,9 +265,11 @@ function Dashboard() {
                             {row.applied} / {row.total}
                           </td>
                           <td>
-                            <span className={`overview-status overview-status-${row.status}`}>
-                              {row.status === 'open' ? 'Open' : statusLabel(row.status)}
-                            </span>
+                            {row.status !== 'open' && (
+                              <span className={`overview-status overview-status-${row.status}`}>
+                                {statusLabel(row.status)}
+                              </span>
+                            )}
                           </td>
                           <td className="overview-col-action">
                             <Link
@@ -288,11 +289,6 @@ function Dashboard() {
               <section className="overview-panel" aria-label="Conflicts list">
                 <div className="overview-panel-header">
                   <h2>{overview.openItems.length > 0 ? 'Open conflicts' : 'All conflicts'}</h2>
-                  <span className="overview-panel-count">
-                    {overview.openItems.length > 0
-                      ? `${overview.openItems.length} open`
-                      : `${overview.conflictItems.length} total`}
-                  </span>
                 </div>
                 <div className="overview-conflict-list">
                   {(overview.openItems.length > 0 ? overview.openItems : overview.conflictItems).map((item) => (

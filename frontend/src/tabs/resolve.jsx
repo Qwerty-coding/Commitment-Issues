@@ -8,6 +8,7 @@ import {
   PROVIDER_ERROR_CODES,
   computeChangedLines,
   formatDuration,
+  formatErrorDetail,
   getConflictDisplayName,
   getItemKey,
   getRegionSides,
@@ -1013,17 +1014,17 @@ function Resolve({
       <div className="resolve-state-page">
         {providerUnavailable ? (
           <div className="resolve-state-box resolve-state-warning" role="alert">
-            <h2>AI Provider Unavailable</h2>
-            <p>
-              The configured AI provider could not be reached. Ensure your local provider is running
-              and the model is downloaded, or configure API credentials.
-            </p>
-            <p className="resolve-state-detail">
-              {error.code ? `${error.code}: ` : ''}
-              {error.message}
-            </p>
+            <h2>
+              {error.code === 'PROVIDER_UNAVAILABLE'
+                ? 'AI is offline. Start Ollama, then Retry.'
+                : 'AI provider is unavailable. Check configuration, then Retry.'}
+            </h2>
+            <details className="resolve-error-details">
+              <summary>Technical details</summary>
+              <p className="resolve-state-detail">{formatErrorDetail(error.code, error.message)}</p>
+            </details>
             <button type="button" className="resolve-btn" onClick={retry}>
-              Retry Connection
+              Retry
             </button>
           </div>
         ) : error.code === 'TIMEOUT' ? (
@@ -1222,14 +1223,20 @@ function Resolve({
 
       {suggestionsError && (
         <div className="resolve-banner resolve-banner-warning" role="alert">
-          <div>
-            <strong>
-              {PROVIDER_ERROR_CODES.has(suggestionsError.code)
-                ? 'AI Provider Unavailable:'
-                : 'Suggestions could not be loaded:'}
-            </strong>{' '}
-            {suggestionsError.code ? `${suggestionsError.code}: ` : ''}
-            {suggestionsError.message}
+          <div className="resolve-banner-main">
+            <span>
+              {suggestionsError.code === 'PROVIDER_UNAVAILABLE'
+                ? 'AI is offline. Start Ollama, then Retry.'
+                : PROVIDER_ERROR_CODES.has(suggestionsError.code)
+                  ? 'AI provider is unavailable. Check configuration, then Retry.'
+                  : 'Suggestions could not be loaded.'}
+            </span>
+            <details className="resolve-error-details">
+              <summary>Technical details</summary>
+              <span className="resolve-state-detail">
+                {formatErrorDetail(suggestionsError.code, suggestionsError.message)}
+              </span>
+            </details>
           </div>
           <button type="button" className="resolve-btn resolve-btn-sm" onClick={retry}>
             Retry
@@ -1409,11 +1416,10 @@ function Resolve({
                   </div>
                 )}
 
-                {isNoSuggestion && (
+                {isNoSuggestion && !suggestionsError && (
                   <div className="resolve-banner resolve-banner-warning" role="status">
                     <div>
-                      <strong>No suggestion available:</strong> This conflict region was not returned by the
-                      suggestions endpoint (it may still be generating or was skipped by deduplication).
+                      No suggestion available for this conflict. Click Retry to try again.
                     </div>
                     <button type="button" className="resolve-btn resolve-btn-sm" onClick={retry}>
                       Retry

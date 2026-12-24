@@ -138,7 +138,10 @@ describe('Suggestions / Resolve Workspace', () => {
       status: 503,
       json: async () => ({
         success: false,
-        error: { code: 'PROVIDER_UNAVAILABLE', message: 'Ollama is unreachable at localhost:11434' },
+        error: {
+          code: 'PROVIDER_UNAVAILABLE',
+          message: 'PROVIDER_UNAVAILABLE: Ollama is unreachable at localhost:11434',
+        },
       }),
     })
 
@@ -149,9 +152,66 @@ describe('Suggestions / Resolve Workspace', () => {
     )
 
     await waitFor(() => {
-      expect(screen.getByText('AI Provider Unavailable')).toBeInTheDocument()
-      expect(screen.getByText(/Ollama is unreachable/i)).toBeInTheDocument()
+      expect(screen.getByText('AI is offline. Start Ollama, then Retry.')).toBeInTheDocument()
     })
+    const details = screen.getByText('Technical details').closest('details')
+    expect(details).not.toHaveAttribute('open')
+    expect(details.textContent).toContain('PROVIDER_UNAVAILABLE: Ollama is unreachable at localhost:11434')
+    expect(details.textContent).not.toContain('PROVIDER_UNAVAILABLE: PROVIDER_UNAVAILABLE:')
+  })
+
+  it('shows single short offline banner without No suggestion box or deduplication copy', async () => {
+    const analysisOne = [
+      {
+        file: 'conflicts/sample2.py',
+        repository: 'my-repo',
+        conflictRegions: [
+          {
+            index: 0,
+            startLine: 61,
+            endLine: 80,
+            base: '',
+            ours: 'def apply_discounts():\n    return 1',
+            theirs: 'def apply_discounts():\n    return 2',
+          },
+        ],
+        smartDiff: { collisions: [] },
+      },
+    ]
+
+    globalThis.fetch = vi.fn((url) => {
+      const urlStr = String(url)
+      if (urlStr.includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: analysisOne }) })
+      }
+      if (urlStr.includes('/api/suggestions')) {
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          json: async () => ({
+            success: false,
+            error: {
+              code: 'PROVIDER_UNAVAILABLE',
+              message: 'PROVIDER_UNAVAILABLE: connection refused',
+            },
+          }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+    })
+
+    render(
+      <MemoryRouter>
+        <Resolve />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText('AI is offline. Start Ollama, then Retry.')).toBeInTheDocument()
+    expect(screen.queryByText(/No suggestion available/i)).not.toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(/dedup/i)
+    const details = screen.getByText('Technical details').closest('details')
+    expect(details.textContent).toContain('PROVIDER_UNAVAILABLE: connection refused')
+    expect(details.textContent).not.toContain('PROVIDER_UNAVAILABLE: PROVIDER_UNAVAILABLE:')
   })
 
   it('renders Check score and findings checklist when provided', async () => {
@@ -996,7 +1056,8 @@ describe('Suggestions / Resolve Workspace', () => {
     expect(missingTab).toHaveTextContent('No suggestion')
 
     fireEvent.click(missingTab)
-    expect(await screen.findByText(/No suggestion available:/i)).toBeInTheDocument()
+    expect(await screen.findByText(/No suggestion available for this conflict/i)).toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(/dedup/i)
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Explicitly Approve/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Apply Patch/i })).not.toBeInTheDocument()

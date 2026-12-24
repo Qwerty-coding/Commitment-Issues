@@ -142,6 +142,8 @@ describe('Dashboard / Overview', () => {
     expect(within(filesTable).queryByText('Changes')).not.toBeInTheDocument()
     expect(within(filesTable).queryByText('Ours / Theirs')).not.toBeInTheDocument()
     expect(within(filesTable).queryByText('Risk')).not.toBeInTheDocument()
+    expect(within(filesTable).queryByText('2 files')).not.toBeInTheDocument()
+    expect(within(filesTable).queryByText('Open')).not.toBeInTheDocument()
 
     const viewLinks = within(filesTable).getAllByRole('link', { name: 'View' })
     expect(viewLinks).toHaveLength(2)
@@ -153,6 +155,7 @@ describe('Dashboard / Overview', () => {
     expect(within(conflictsPanel).getByText('Proposed')).toBeInTheDocument()
     expect(within(conflictsPanel).queryByText('Reverted')).not.toBeInTheDocument()
     expect(within(conflictsPanel).queryByText('Open')).not.toBeInTheDocument()
+    expect(within(conflictsPanel).queryByText('3 open')).not.toBeInTheDocument()
 
     const resolveLinks = within(conflictsPanel).getAllByRole('link', { name: 'Resolve' })
     expect(resolveLinks).toHaveLength(3)
