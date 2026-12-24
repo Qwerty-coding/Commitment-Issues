@@ -387,10 +387,34 @@ func (n SemanticNode) callableKind() bool {
 	return callableKind(n.Kind)
 }
 
+// parseCallTarget classifies a raw call expression from the AST.
+// Direct receiver calls on self, this, or cls (such as "self.validate",
+// "this.render", "cls.from_dict", "this->reset", "$this->save") return
+// isSelf=true and the bare method name. Chained attribute calls such as
+// "self.client.post" or "this.db.get" return isSelf=true and name="" so they
+// are never misattributed to a method on the enclosing class or another class.
+func parseCallTarget(raw string) (name string, isSelf bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	for _, prefix := range []string{"self.", "this.", "cls.", "$this->", "this->"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			rest := trimmed[len(prefix):]
+			if rest == "" || strings.ContainsAny(rest, ".->()[] \t\r\n") {
+				return "", true
+			}
+			return rest, true
+		}
+	}
+	return trimmed, false
+}
+
 func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 	result := SemanticGraph{Nodes: []SemanticNode{}, Edges: []SemanticEdge{}}
 	nodeByKey := make(map[string]SemanticNode)
-	// funcByName indexes callable nodes by their lowercase bare name. Because
+	// funcByName indexes callable nodes by their exact bare name so case
+	// differences (e.g. Order vs order) never produce false edges. Because
 	// methods like toString()/render()/close() exist in many classes, a bare
 	// name is ambiguous; we keep every candidate so edge resolution can be
 	// scope-aware instead of picking an arbitrary same-named method.
@@ -409,8 +433,7 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 		result.Nodes = append(result.Nodes, node)
 		nodeByKey[node.Identity] = node
 		if node.callableKind() {
-			nameKey := strings.ToLower(node.Name)
-			funcByName[nameKey] = append(funcByName[nameKey], node)
+			funcByName[node.Name] = append(funcByName[node.Name], node)
 		}
 	}
 
@@ -427,12 +450,12 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 		nodeByKey[node.Identity] = node
 	}
 
-	// scopeByNodeID maps a callable node's ID to the scope it was declared in
-	// (its enclosing class/namespace/file), so call resolution can prefer a
-	// callee in the SAME scope over an unrelated same-named method elsewhere.
+	// scopeByNodeID maps a callable node's ID to the exact scope it was
+	// declared in (its enclosing class/namespace/file), so call resolution
+	// matches methods in the same scope without cross-class or case guesses.
 	scopeByNodeID := make(map[string]string, len(ctx.Functions))
 	for _, fn := range ctx.Functions {
-		scopeByNodeID[semanticNodeIDFor(fn)] = strings.ToLower(fn.Scope)
+		scopeByNodeID[semanticNodeIDFor(fn)] = fn.Scope
 	}
 
 	edgeSeen := make(map[string]struct{})
@@ -441,16 +464,20 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 			continue
 		}
 		sourceID := semanticNodeIDFor(fn)
-		callerScope := strings.ToLower(fn.Scope)
+		callerScope := fn.Scope
 		for _, callName := range fn.Calls {
-			candidates := funcByName[strings.ToLower(callName)]
+			targetName, isSelf := parseCallTarget(callName)
+			if targetName == "" {
+				continue
+			}
+			candidates := funcByName[targetName]
 			if len(candidates) == 0 {
 				continue
 			}
-			target, ok := resolveCallTarget(candidates, callerScope, scopeByNodeID)
+			target, ok := resolveCallTarget(candidates, callerScope, scopeByNodeID, isSelf)
 			if !ok {
-				// Ambiguous bare name with no same-scope match: skip rather than
-				// draw a false edge between unrelated classes.
+				// Unresolved or ambiguous call: skip rather than draw a false
+				// edge between unrelated classes.
 				continue
 			}
 			edgeID := fmt.Sprintf("%s__CALLS__%s", sourceID, target.ID)
@@ -474,26 +501,49 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 	return result
 }
 
-// resolveCallTarget picks the best callee for a call made from callerScope.
-// Resolution order:
-//  1. exactly one candidate in the SAME scope as the caller (the common case:
-//     a method calling another method of its own class);
-//  2. exactly one candidate overall (unambiguous global function);
-//  3. otherwise the call is ambiguous and no edge is drawn — matching a bare
-//     method name like toString() to an arbitrary unrelated class would be a
-//     false structural edge.
-func resolveCallTarget(candidates []SemanticNode, callerScope string, scopeByNodeID map[string]string) (SemanticNode, bool) {
+// resolveCallTarget picks the callee for a call made from callerScope.
+//   - For direct self/this/cls calls (isSelf == true), only a unique candidate
+//     in the exact same non-empty class scope matches; never guess across
+//     classes or fall back to unscoped functions.
+//   - For bare calls (isSelf == false), resolution prefers a unique candidate
+//     in the caller's exact scope, then falls back only to a unique unscoped
+//     (file/module-level) callable — never to a method inside another class.
+func resolveCallTarget(candidates []SemanticNode, callerScope string, scopeByNodeID map[string]string, isSelf bool) (SemanticNode, bool) {
+	if isSelf {
+		if callerScope == "" {
+			return SemanticNode{}, false
+		}
+		var sameScope []SemanticNode
+		for _, c := range candidates {
+			if scopeByNodeID[c.ID] == callerScope {
+				sameScope = append(sameScope, c)
+			}
+		}
+		if len(sameScope) == 1 {
+			return sameScope[0], true
+		}
+		return SemanticNode{}, false
+	}
+
 	var sameScope []SemanticNode
+	var globalScope []SemanticNode
 	for _, c := range candidates {
-		if scopeByNodeID[c.ID] == callerScope {
+		cScope := scopeByNodeID[c.ID]
+		if cScope == callerScope {
 			sameScope = append(sameScope, c)
+		}
+		if cScope == "" {
+			globalScope = append(globalScope, c)
 		}
 	}
 	if len(sameScope) == 1 {
 		return sameScope[0], true
 	}
-	if len(candidates) == 1 {
-		return candidates[0], true
+	if len(sameScope) > 1 {
+		return SemanticNode{}, false
+	}
+	if len(globalScope) == 1 {
+		return globalScope[0], true
 	}
 	return SemanticNode{}, false
 }

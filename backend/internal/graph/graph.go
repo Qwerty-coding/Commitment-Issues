@@ -148,19 +148,97 @@ func BuildCyGraph(repoRoot, fileName string, diff semantic.SmartDiffResult, sema
 	}
 
 	if len(semanticGraphs) > 0 {
-		semanticToCyID := make(map[string]string)
-		for _, node := range semanticGraphs[0].Nodes {
-			key := node.Identity
-			if key == "" {
-				key = strings.ToLower(node.Kind) + ":" + node.Name
-			}
-			if cyID, ok := nodeIDByKey[key]; ok {
+		sg := semanticGraphs[0]
+		semNodeByID := make(map[string]semantic.SemanticNode, len(sg.Nodes))
+		semanticToCyID := make(map[string]string, len(sg.Nodes))
+		seedQueue := make([]string, 0)
+		reachable := make(map[string]struct{}, len(sg.Nodes))
+
+		for _, node := range sg.Nodes {
+			semNodeByID[node.ID] = node
+			if cyID, ok := matchExistingNodeID(node, nodeIDByKey); ok {
 				semanticToCyID[node.ID] = cyID
+				if _, seen := reachable[node.ID]; !seen {
+					reachable[node.ID] = struct{}{}
+					seedQueue = append(seedQueue, node.ID)
+				}
 			}
 		}
 
+		// Keep unchanged nodes connected to changed/colliding nodes via CALLS
+		// edges (e.g. unchanged helper methods called by a conflicted method),
+		// while leaving disconnected unchanged nodes out if a full graph is passed.
+		outgoing := make(map[string][]string)
+		incoming := make(map[string][]string)
+		for _, edge := range sg.Edges {
+			if edge.Type != "CALLS" {
+				continue
+			}
+			outgoing[edge.Source] = append(outgoing[edge.Source], edge.Target)
+			incoming[edge.Target] = append(incoming[edge.Target], edge.Source)
+		}
+		for len(seedQueue) > 0 {
+			curr := seedQueue[0]
+			seedQueue = seedQueue[1:]
+			for _, next := range outgoing[curr] {
+				if _, ok := semNodeByID[next]; !ok {
+					continue
+				}
+				if _, seen := reachable[next]; !seen {
+					reachable[next] = struct{}{}
+					seedQueue = append(seedQueue, next)
+				}
+			}
+			for _, prev := range incoming[curr] {
+				if _, ok := semNodeByID[prev]; !ok {
+					continue
+				}
+				if _, seen := reachable[prev]; !seen {
+					reachable[prev] = struct{}{}
+					seedQueue = append(seedQueue, prev)
+				}
+			}
+		}
+
+		type pendingNode struct {
+			key  string
+			node semantic.SemanticNode
+		}
+		var unchangedNodes []pendingNode
+		for _, node := range sg.Nodes {
+			if _, mapped := semanticToCyID[node.ID]; mapped {
+				continue
+			}
+			if _, keep := reachable[node.ID]; !keep {
+				continue
+			}
+			unchangedNodes = append(unchangedNodes, pendingNode{
+				key:  semanticNodeKey(node),
+				node: node,
+			})
+		}
+		sort.SliceStable(unchangedNodes, func(i, j int) bool {
+			if unchangedNodes[i].key != unchangedNodes[j].key {
+				return unchangedNodes[i].key < unchangedNodes[j].key
+			}
+			return unchangedNodes[i].node.ID < unchangedNodes[j].node.ID
+		})
+		for _, item := range unchangedNodes {
+			nodeID := sanitizeID(rootID + "__" + item.key)
+			nodeIDByKey[item.key] = nodeID
+			semanticToCyID[item.node.ID] = nodeID
+			appendNode(CyNode{Data: CyNodeData{
+				ID:     nodeID,
+				Parent: rootID,
+				Label:  formatSemanticNodeLabel(item.node.Kind, item.node.Name, item.node.Line),
+				Status: "unchanged",
+				Kind:   item.node.Kind,
+				Line:   item.node.Line,
+			}})
+		}
+
 		seenEdgeIDs := make(map[string]struct{})
-		for _, edge := range semanticGraphs[0].Edges {
+		for _, edge := range sg.Edges {
 			if edge.Type != "CALLS" {
 				continue
 			}
@@ -229,6 +307,38 @@ func diffKey(item semantic.DiffItem) string {
 		return item.Identity
 	}
 	return strings.ToLower(item.Kind) + ":" + item.Name
+}
+
+func semanticNodeKey(node semantic.SemanticNode) string {
+	if node.Identity != "" {
+		return node.Identity
+	}
+	return strings.ToLower(node.Kind) + ":" + node.Name
+}
+
+func matchExistingNodeID(node semantic.SemanticNode, nodeIDByKey map[string]string) (string, bool) {
+	if cyID, ok := nodeIDByKey[semanticNodeKey(node)]; ok {
+		return cyID, true
+	}
+	if node.Identity != "" {
+		parts := strings.SplitN(node.Identity, "|", 5)
+		if len(parts) == 5 {
+			declKey := "decl|" + strings.Join(parts[:4], "|")
+			if cyID, ok := nodeIDByKey[declKey]; ok {
+				return cyID, true
+			}
+		} else if cyID, ok := nodeIDByKey["decl|||"+node.Kind+"|"+node.Name]; ok {
+			return cyID, true
+		}
+	}
+	return "", false
+}
+
+func formatSemanticNodeLabel(kind, name string, line int) string {
+	if line > 0 {
+		return fmt.Sprintf("%s: %s (L%d)", kind, name, line)
+	}
+	return fmt.Sprintf("%s: %s", kind, name)
 }
 
 func sanitizeID(s string) string {

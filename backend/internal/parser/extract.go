@@ -11,11 +11,16 @@ import (
 // and extracts functions, methods, constructors, classes, structs, interfaces,
 // variables, imports, calls, qualified scopes, signatures, and line ranges.
 func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTContext, scope, currentFunction, lang string) {
+	extractLanguageDataAt(node, sourceCode, contextData, scope, currentFunction, -1, lang)
+}
+
+func extractLanguageDataAt(node *sitter.Node, sourceCode []byte, contextData *ASTContext, scope, currentFunction string, currentFuncIdx int, lang string) {
 	if node == nil {
 		return
 	}
 
 	nextFunction := currentFunction
+	nextFuncIdx := currentFuncIdx
 	nextScope := scope
 	nodeType := node.Type()
 
@@ -34,6 +39,7 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 				kind = "Method"
 			}
 			nextFunction = name
+			nextFuncIdx = len(contextData.Functions)
 			nextScope = joinScope(scope, name)
 			contextData.Functions = append(contextData.Functions, CodeElement{
 				Name:      name,
@@ -69,6 +75,7 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 			}
 
 			nextFunction = name
+			nextFuncIdx = len(contextData.Functions)
 			nextScope = joinScope(methodScope, name)
 			contextData.Functions = append(contextData.Functions, CodeElement{
 				Name:      name,
@@ -86,6 +93,7 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 		name := extractNodeFieldOrChild(node, "name", sourceCode)
 		if name != "" {
 			nextFunction = name
+			nextFuncIdx = len(contextData.Functions)
 			nextScope = joinScope(scope, name)
 			contextData.Functions = append(contextData.Functions, CodeElement{
 				Name:      name,
@@ -103,6 +111,7 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 		name := extractNodeFieldOrChild(node, "name", sourceCode)
 		if name != "" {
 			nextFunction = name
+			nextFuncIdx = len(contextData.Functions)
 			nextScope = joinScope(scope, name)
 			contextData.Functions = append(contextData.Functions, CodeElement{
 				Name:      name,
@@ -292,6 +301,7 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 				endL := int(nameNode.EndPoint().Row) + 1
 				if IsFunctionLike(valueNode) {
 					childFunction := name
+					childFuncIdx := len(contextData.Functions)
 					childScope := joinScope(scope, name)
 					contextData.Functions = append(contextData.Functions, CodeElement{
 						Name:      name,
@@ -303,7 +313,7 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 						Signature: signatureOf(valueNode, sourceCode),
 					})
 					if valueNode != nil {
-						extractLanguageData(valueNode, sourceCode, contextData, childScope, childFunction, lang)
+						extractLanguageDataAt(valueNode, sourceCode, contextData, childScope, childFunction, childFuncIdx, lang)
 					}
 				} else {
 					contextData.Variables = append(contextData.Variables, CodeElement{
@@ -434,14 +444,18 @@ func extractLanguageData(node *sitter.Node, sourceCode []byte, contextData *ASTC
 		if nextFunction != "" {
 			callName := extractCallName(node, sourceCode)
 			if callName != "" {
-				recordCallOnFunction(contextData, nextFunction, callName)
+				if nextFuncIdx >= 0 && nextFuncIdx < len(contextData.Functions) {
+					recordCallOnFunctionAt(contextData, nextFuncIdx, callName)
+				} else {
+					recordCallOnFunction(contextData, nextFunction, callName)
+				}
 			}
 		}
 	}
 
 	// Recurse into children with updated scope and current function
 	for i := 0; i < int(node.ChildCount()); i++ {
-		extractLanguageData(node.Child(i), sourceCode, contextData, nextScope, nextFunction, lang)
+		extractLanguageDataAt(node.Child(i), sourceCode, contextData, nextScope, nextFunction, nextFuncIdx, lang)
 	}
 }
 
@@ -519,6 +533,21 @@ func extractCDeclaratorName(node *sitter.Node, sourceCode []byte) string {
 
 // extractCallName extracts callee identifier for call expressions across languages.
 func extractCallName(node *sitter.Node, sourceCode []byte) string {
+	// Java method_invocation splits `this.foo()` into `object` and `name`.
+	// Preserve the receiver so self/this calls stay scoped to the caller's class
+	// and calls on other objects are never mistaken for bare method calls.
+	if node.Type() == "method_invocation" {
+		if name := node.ChildByFieldName("name"); name != nil {
+			methodName := strings.TrimSpace(name.Content(sourceCode))
+			if obj := node.ChildByFieldName("object"); obj != nil {
+				objName := strings.TrimSpace(obj.Content(sourceCode))
+				if objName != "" && methodName != "" {
+					return objName + "." + methodName
+				}
+			}
+			return methodName
+		}
+	}
 	callee := node.ChildByFieldName("function")
 	if callee == nil {
 		callee = node.ChildByFieldName("name")
@@ -535,16 +564,26 @@ func extractCallName(node *sitter.Node, sourceCode []byte) string {
 	return ""
 }
 
+// recordCallOnFunctionAt appends callName to contextData.Functions[idx].Calls
+// without duplicates, preserving exact ownership for same-named methods in
+// different classes and overloads.
+func recordCallOnFunctionAt(contextData *ASTContext, idx int, callName string) {
+	if idx < 0 || idx >= len(contextData.Functions) {
+		return
+	}
+	for _, existing := range contextData.Functions[idx].Calls {
+		if existing == callName {
+			return
+		}
+	}
+	contextData.Functions[idx].Calls = append(contextData.Functions[idx].Calls, callName)
+}
+
 // recordCallOnFunction appends callName to the matching function's Calls list without duplicates.
 func recordCallOnFunction(contextData *ASTContext, funcName, callName string) {
 	for i := range contextData.Functions {
 		if contextData.Functions[i].Name == funcName {
-			for _, existing := range contextData.Functions[i].Calls {
-				if existing == callName {
-					return
-				}
-			}
-			contextData.Functions[i].Calls = append(contextData.Functions[i].Calls, callName)
+			recordCallOnFunctionAt(contextData, i, callName)
 			return
 		}
 	}

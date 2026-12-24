@@ -607,3 +607,76 @@ func TestParseAndExtract_DiagnosticsOnSyntaxError(t *testing.T) {
 	}
 }
 
+func TestExtractData_DuplicateMethodNamesKeepOwnCalls(t *testing.T) {
+	code := `class Alpha:
+    def run(self):
+        self.alpha_step()
+
+    def alpha_step(self):
+        pass
+
+class Beta:
+    def run(self):
+        self.beta_step()
+
+    def beta_step(self):
+        pass
+`
+	ctx, err := ParseAndExtract("dup.py", []byte(code))
+	if err != nil {
+		t.Fatalf("ParseAndExtract failed: %v", err)
+	}
+
+	var alphaRun, betaRun *CodeElement
+	for i := range ctx.Functions {
+		fn := &ctx.Functions[i]
+		if fn.Name == "run" && fn.Scope == "Alpha" {
+			alphaRun = fn
+		}
+		if fn.Name == "run" && fn.Scope == "Beta" {
+			betaRun = fn
+		}
+	}
+	if alphaRun == nil || betaRun == nil {
+		t.Fatalf("expected both Alpha.run and Beta.run, got %#v", ctx.Functions)
+	}
+	if len(alphaRun.Calls) != 1 || alphaRun.Calls[0] != "self.alpha_step" {
+		t.Errorf("Alpha.run calls = %v, want [self.alpha_step]", alphaRun.Calls)
+	}
+	if len(betaRun.Calls) != 1 || betaRun.Calls[0] != "self.beta_step" {
+		t.Errorf("Beta.run calls = %v, want [self.beta_step]", betaRun.Calls)
+	}
+}
+
+func TestExtractData_JavaPreservesReceiverOnMethodInvocation(t *testing.T) {
+	code := `public class Service {
+    public void run(Other other) {
+        this.helper();
+        other.helper();
+        plain();
+    }
+
+    public void helper() {}
+    public void plain() {}
+}
+`
+	ctx, err := ParseAndExtract("Service.java", []byte(code))
+	if err != nil {
+		t.Fatalf("ParseAndExtract failed: %v", err)
+	}
+
+	runFn, ok := findFunction(ctx.Functions, "run")
+	if !ok {
+		t.Fatalf("run method not found: %#v", ctx.Functions)
+	}
+	want := []string{"this.helper", "other.helper", "plain"}
+	if len(runFn.Calls) != len(want) {
+		t.Fatalf("run calls = %v, want %v", runFn.Calls, want)
+	}
+	for i := range want {
+		if runFn.Calls[i] != want[i] {
+			t.Errorf("run calls[%d] = %q, want %q (all: %v)", i, runFn.Calls[i], want[i], runFn.Calls)
+		}
+	}
+}
+

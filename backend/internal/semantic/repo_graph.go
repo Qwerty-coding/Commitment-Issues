@@ -235,6 +235,12 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 			}
 		}
 
+		importedFileList := make([]string, 0, len(importedFiles))
+		for targetFile := range importedFiles {
+			importedFileList = append(importedFileList, targetFile)
+		}
+		sort.Strings(importedFileList)
+
 		// Resolve calls from functions in this file
 		symbols := table.SymbolsByFile[fPath]
 		for _, sym := range symbols {
@@ -245,15 +251,34 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 
 			for _, callName := range sym.Calls {
 				cleanCall := strings.TrimSpace(callName)
-				if cleanCall == "" {
+				targetName, isSelf := parseCallTarget(cleanCall)
+				if targetName == "" {
 					continue
 				}
 
-				// Check same-file first
-				foundLocal := false
+				// Check same-file callable symbols with exact case matching.
+				// Variables and non-callable declarations (e.g. Order vs order)
+				// are never valid call targets.
+				var sameScope []GlobalSymbol
+				var globalLocal []GlobalSymbol
 				for _, otherSym := range symbols {
-					if strings.EqualFold(otherSym.Name, cleanCall) && otherSym.Identity != sym.Identity {
-						targetNodeID := "sym__" + sanitizeID(fPath+"__"+otherSym.Identity)
+					if !callableKind(otherSym.Kind) || otherSym.Identity == sym.Identity || otherSym.Name != targetName {
+						continue
+					}
+					if otherSym.Scope == sym.Scope {
+						sameScope = append(sameScope, otherSym)
+					}
+					if otherSym.Scope == "" {
+						globalLocal = append(globalLocal, otherSym)
+					}
+				}
+
+				if isSelf {
+					// self/this/cls calls match a unique method in the exact same
+					// class scope only; never guess across classes or files.
+					if sym.Scope != "" && len(sameScope) == 1 {
+						targetSym := sameScope[0]
+						targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
 						addEdge(RepoEdge{
 							ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
 							Source: symNodeID,
@@ -261,46 +286,71 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 							Type:   EdgeCallsLocal,
 							Label:  cleanCall,
 						})
-						foundLocal = true
-						break
 					}
-				}
-
-				if foundLocal {
 					continue
 				}
 
-				// Check explicitly imported files
-				resolvedCross := false
-				for targetFile := range importedFiles {
+				if len(sameScope) == 1 {
+					targetSym := sameScope[0]
+					targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
+					addEdge(RepoEdge{
+						ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
+						Source: symNodeID,
+						Target: targetNodeID,
+						Type:   EdgeCallsLocal,
+						Label:  cleanCall,
+					})
+					continue
+				}
+				if len(sameScope) > 1 {
+					continue
+				}
+				if len(globalLocal) == 1 {
+					targetSym := globalLocal[0]
+					targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
+					addEdge(RepoEdge{
+						ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
+						Source: symNodeID,
+						Target: targetNodeID,
+						Type:   EdgeCallsLocal,
+						Label:  cleanCall,
+					})
+					continue
+				}
+				if len(globalLocal) > 1 {
+					continue
+				}
+
+				// Check explicitly imported files for a unique exported unscoped callable.
+				var importedMatches []GlobalSymbol
+				for _, targetFile := range importedFileList {
 					for _, targetSym := range table.SymbolsByFile[targetFile] {
-						if targetSym.Exported && strings.EqualFold(targetSym.Name, cleanCall) {
-							targetNodeID := "sym__" + sanitizeID(targetFile+"__"+targetSym.Identity)
-							addEdge(RepoEdge{
-								ID:     fmt.Sprintf("%s__CALLS_CROSS__%s", symNodeID, targetNodeID),
-								Source: symNodeID,
-								Target: targetNodeID,
-								Type:   EdgeCallsCross,
-								Label:  cleanCall,
-							})
-							resolvedCross = true
-							break
+						if callableKind(targetSym.Kind) && targetSym.Exported && targetSym.Scope == "" && targetSym.Name == targetName {
+							importedMatches = append(importedMatches, targetSym)
 						}
 					}
-					if resolvedCross {
-						break
-					}
 				}
-
-				if resolvedCross {
+				if len(importedMatches) == 1 {
+					targetSym := importedMatches[0]
+					targetNodeID := "sym__" + sanitizeID(targetSym.File+"__"+targetSym.Identity)
+					addEdge(RepoEdge{
+						ID:     fmt.Sprintf("%s__CALLS_CROSS__%s", symNodeID, targetNodeID),
+						Source: symNodeID,
+						Target: targetNodeID,
+						Type:   EdgeCallsCross,
+						Label:  cleanCall,
+					})
+					continue
+				}
+				if len(importedMatches) > 1 {
 					continue
 				}
 
-				// Check global exported symbols by name if unique
-				candidates := table.SymbolsByName[strings.ToLower(cleanCall)]
+				// Check global exported unscoped callables by exact name if unique.
+				candidates := table.SymbolsByName[strings.ToLower(targetName)]
 				var exportedCandidates []GlobalSymbol
 				for _, c := range candidates {
-					if c.Exported && c.File != fPath {
+					if callableKind(c.Kind) && c.Exported && c.Scope == "" && c.File != fPath && c.Name == targetName {
 						exportedCandidates = append(exportedCandidates, c)
 					}
 				}

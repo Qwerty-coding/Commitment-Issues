@@ -163,3 +163,180 @@ func TestResolveImportToFile(t *testing.T) {
 	}
 }
 
+func TestBuildRepoGraph_DoesNotMatchCallToVariableOrWrongCase(t *testing.T) {
+	files := map[string]parser.ASTContext{
+		"orders.py": {
+			Language: "python",
+			Functions: []parser.CodeElement{
+				{
+					File:      "orders.py",
+					Scope:     "OrderProcessingEngine",
+					Name:      "process_order_lifecycle",
+					Kind:      "Method",
+					Line:      10,
+					Signature: "(self, payload)",
+					Calls:     []string{"Order", "order", "len"},
+				},
+			},
+			Variables: []parser.CodeElement{
+				{
+					File:  "orders.py",
+					Scope: "OrderProcessingEngine.process_order_lifecycle",
+					Name:  "order",
+					Kind:  "Variable",
+					Line:  12,
+				},
+			},
+		},
+		"stats.go": {
+			Language: "go",
+			Functions: []parser.CodeElement{
+				{
+					File:  "stats.go",
+					Scope: "",
+					Name:  "Len",
+					Kind:  "Function",
+					Line:  5,
+				},
+			},
+			Variables: []parser.CodeElement{
+				{
+					File:  "stats.go",
+					Scope: "",
+					Name:  "Order",
+					Kind:  "Variable",
+					Line:  2,
+				},
+			},
+		},
+	}
+
+	g := semantic.BuildRepoGraph(files)
+	for _, e := range g.Edges {
+		if e.Type == semantic.EdgeCallsLocal || e.Type == semantic.EdgeCallsCross {
+			t.Errorf("unexpected call edge (variable or case mismatch): %+v", e)
+		}
+	}
+}
+
+func TestBuildRepoGraph_SelfThisClsSameClassOnly(t *testing.T) {
+	files := map[string]parser.ASTContext{
+		"service.py": {
+			Language: "python",
+			Imports: []parser.CodeElement{
+				{Content: "from other import only_elsewhere", Line: 1},
+			},
+			Functions: []parser.CodeElement{
+				{
+					File:      "service.py",
+					Scope:     "OrderEngine",
+					Name:      "process",
+					Kind:      "Method",
+					Line:      10,
+					Signature: "(self)",
+					Calls:     []string{"self.validate", "self.only_in_b", "self.only_elsewhere", "self.client.validate", "cls.build_meta", "this.only_in_b"},
+				},
+				{
+					File:      "service.py",
+					Scope:     "OrderEngine",
+					Name:      "validate",
+					Kind:      "Method",
+					Line:      20,
+					Signature: "(self)",
+				},
+				{
+					File:      "service.py",
+					Scope:     "OrderEngine",
+					Name:      "build_meta",
+					Kind:      "Method",
+					Line:      25,
+					Signature: "(cls)",
+				},
+				{
+					File:      "service.py",
+					Scope:     "OtherClass",
+					Name:      "validate",
+					Kind:      "Method",
+					Line:      40,
+					Signature: "(self)",
+				},
+				{
+					File:      "service.py",
+					Scope:     "OtherClass",
+					Name:      "only_in_b",
+					Kind:      "Method",
+					Line:      45,
+					Signature: "(self)",
+				},
+			},
+		},
+		"other.py": {
+			Language: "python",
+			Functions: []parser.CodeElement{
+				{
+					File:      "other.py",
+					Scope:     "",
+					Name:      "only_elsewhere",
+					Kind:      "Function",
+					Line:      3,
+					Signature: "()",
+				},
+			},
+		},
+	}
+
+	g := semantic.BuildRepoGraph(files)
+	nodeByID := map[string]semantic.RepoNode{}
+	for _, n := range g.Nodes {
+		nodeByID[n.ID] = n
+	}
+
+	var callEdges []semantic.RepoEdge
+	for _, e := range g.Edges {
+		if e.Type == semantic.EdgeCallsLocal || e.Type == semantic.EdgeCallsCross {
+			callEdges = append(callEdges, e)
+		}
+	}
+	if len(callEdges) != 2 {
+		t.Fatalf("expected 2 same-class call edges, got %d: %+v", len(callEdges), callEdges)
+	}
+	for _, e := range callEdges {
+		if e.Type != semantic.EdgeCallsLocal {
+			t.Errorf("expected local CALLS edge, got %+v", e)
+		}
+		target := nodeByID[e.Target]
+		if target.Scope != "OrderEngine" {
+			t.Errorf("expected target in OrderEngine, got %+v (edge=%+v)", target, e)
+		}
+		if target.Name != "validate" && target.Name != "build_meta" {
+			t.Errorf("unexpected target name %q", target.Name)
+		}
+	}
+}
+
+func TestBuildRepoGraph_BareCallDoesNotMatchOtherClassMethod(t *testing.T) {
+	files := map[string]parser.ASTContext{
+		"a.py": {
+			Language: "python",
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "A", Name: "run", Kind: "Method", Line: 2, Calls: []string{"only_b"}},
+				{File: "a.py", Scope: "B", Name: "only_b", Kind: "Method", Line: 6},
+			},
+		},
+		"b.py": {
+			Language: "python",
+			Functions: []parser.CodeElement{
+				{File: "b.py", Scope: "Other", Name: "RemoteMethod", Kind: "Method", Line: 3},
+			},
+		},
+	}
+	files["a.py"].Functions[0].Calls = append(files["a.py"].Functions[0].Calls, "RemoteMethod")
+
+	g := semantic.BuildRepoGraph(files)
+	for _, e := range g.Edges {
+		if e.Type == semantic.EdgeCallsLocal || e.Type == semantic.EdgeCallsCross {
+			t.Errorf("bare call must not match a method in another class: %+v", e)
+		}
+	}
+}
+

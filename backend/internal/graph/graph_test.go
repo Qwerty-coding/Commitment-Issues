@@ -108,3 +108,87 @@ func TestMergeGraphs_Empty(t *testing.T) {
 		t.Errorf("merging nothing should produce an empty graph")
 	}
 }
+
+func TestBuildCyGraph_KeepsUnchangedCalledMethods(t *testing.T) {
+	diff := semantic.SmartDiffResult{
+		Collisions: []semantic.DiffItem{
+			{
+				Type:     "COLLISION",
+				Kind:     "Method",
+				Name:     "process_order_lifecycle",
+				Line:     20,
+				File:     "orders.py",
+				Identity: "orders.py|Engine|Method|process_order_lifecycle|(self)",
+			},
+		},
+	}
+	sg := semantic.SemanticGraph{
+		Nodes: []semantic.SemanticNode{
+			{ID: "m_process", Kind: "Method", Name: "process_order_lifecycle", Line: 20, Identity: "orders.py|Engine|Method|process_order_lifecycle|(self)"},
+			{ID: "m_validate", Kind: "Method", Name: "validate_cart", Line: 10, Identity: "orders.py|Engine|Method|validate_cart|(self)"},
+			{ID: "m_leaf", Kind: "Method", Name: "check_sku", Line: 5, Identity: "orders.py|Engine|Method|check_sku|(self)"},
+			{ID: "m_unrelated", Kind: "Method", Name: "unrelated", Line: 50, Identity: "orders.py|Engine|Method|unrelated|(self)"},
+		},
+		Edges: []semantic.SemanticEdge{
+			{ID: "m_process__CALLS__m_validate", Source: "m_process", Target: "m_validate", Type: "CALLS"},
+			{ID: "m_validate__CALLS__m_leaf", Source: "m_validate", Target: "m_leaf", Type: "CALLS"},
+		},
+	}
+
+	g := BuildCyGraph("", "orders.py", diff, sg)
+
+	statusByKindName := map[string]string{}
+	for _, n := range g.Elements.Nodes {
+		statusByKindName[n.Data.Label] = n.Data.Status
+	}
+	if statusByKindName["Method: process_order_lifecycle (L20)"] != "collision" {
+		t.Fatalf("expected collision node, got %#v", statusByKindName)
+	}
+	if statusByKindName["Method: validate_cart (L10)"] != "unchanged" {
+		t.Fatalf("expected unchanged callee validate_cart to be kept, got %#v", statusByKindName)
+	}
+	if statusByKindName["Method: check_sku (L5)"] != "unchanged" {
+		t.Fatalf("expected transitive unchanged callee check_sku to be kept, got %#v", statusByKindName)
+	}
+	if _, exists := statusByKindName["Method: unrelated (L50)"]; exists {
+		t.Fatalf("expected unrelated unchanged node to be omitted, got %#v", statusByKindName)
+	}
+	if len(g.Elements.Edges) != 2 {
+		t.Fatalf("expected 2 CALLS edges preserved, got %d: %+v", len(g.Elements.Edges), g.Elements.Edges)
+	}
+}
+
+func TestBuildCyGraph_DeclReconciledCollisionNotDuplicatedAsUnchanged(t *testing.T) {
+	diff := semantic.SmartDiffResult{
+		Collisions: []semantic.DiffItem{
+			{
+				Type:     "COLLISION",
+				Kind:     "Method",
+				Name:     "apply",
+				Line:     10,
+				File:     "orders.py",
+				Identity: "decl|orders.py|Engine|Method|apply",
+			},
+		},
+	}
+	sg := semantic.SemanticGraph{
+		Nodes: []semantic.SemanticNode{
+			{ID: "m_apply_ours", Kind: "Method", Name: "apply", Line: 10, Identity: "orders.py|Engine|Method|apply|(self, a)"},
+			{ID: "m_apply_theirs", Kind: "Method", Name: "apply", Line: 10, Identity: "orders.py|Engine|Method|apply|(self, a, b)"},
+			{ID: "m_helper", Kind: "Method", Name: "helper", Line: 20, Identity: "orders.py|Engine|Method|helper|(self)"},
+		},
+		Edges: []semantic.SemanticEdge{
+			{ID: "m_apply_ours__CALLS__m_helper", Source: "m_apply_ours", Target: "m_helper", Type: "CALLS"},
+		},
+	}
+
+	g := BuildCyGraph("", "orders.py", diff, sg)
+
+	// file root + 1 reconciled collision node + 1 unchanged helper node = 3 nodes.
+	if len(g.Elements.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes (no duplicate unchanged collision nodes), got %d: %+v", len(g.Elements.Nodes), g.Elements.Nodes)
+	}
+	if len(g.Elements.Edges) != 1 {
+		t.Fatalf("expected 1 CALLS edge from reconciled collision to helper, got %d: %+v", len(g.Elements.Edges), g.Elements.Edges)
+	}
+}

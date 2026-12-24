@@ -66,3 +66,125 @@ func contains(haystack, needle string) bool {
 	}
 	return false
 }
+
+func TestBuildSemanticGraph_SelfThisClsSameClassOnly(t *testing.T) {
+	cases := []struct {
+		name      string
+		functions []parser.CodeElement
+		wantEdges int
+		wantTo    string
+	}{
+		{
+			name: "self call matches same class method",
+			functions: []parser.CodeElement{
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "run", Signature: "(self)", Calls: []string{"self.helper"}},
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "helper", Signature: "(self)"},
+				{File: "a.py", Scope: "B", Kind: "Method", Name: "helper", Signature: "(self)"},
+			},
+			wantEdges: 1,
+			wantTo:    "|A|Method|helper|",
+		},
+		{
+			name: "self call never guesses method in another class",
+			functions: []parser.CodeElement{
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "run", Signature: "(self)", Calls: []string{"self.onlyInB"}},
+				{File: "a.py", Scope: "B", Kind: "Method", Name: "onlyInB", Signature: "(self)"},
+			},
+			wantEdges: 0,
+		},
+		{
+			name: "this call never guesses method in another class or global function",
+			functions: []parser.CodeElement{
+				{File: "a.ts", Scope: "A", Kind: "Method", Name: "run", Signature: "()", Calls: []string{"this.save", "this.globalFn"}},
+				{File: "a.ts", Scope: "B", Kind: "Method", Name: "save", Signature: "()"},
+				{File: "a.ts", Scope: "", Kind: "Function", Name: "globalFn", Signature: "()"},
+			},
+			wantEdges: 0,
+		},
+		{
+			name: "cls call matches same class only",
+			functions: []parser.CodeElement{
+				{File: "a.py", Scope: "Factory", Kind: "Method", Name: "build", Signature: "(cls)", Calls: []string{"cls.validate", "cls.otherOnly"}},
+				{File: "a.py", Scope: "Factory", Kind: "Method", Name: "validate", Signature: "(cls)"},
+				{File: "a.py", Scope: "Other", Kind: "Method", Name: "validate", Signature: "(cls)"},
+				{File: "a.py", Scope: "Other", Kind: "Method", Name: "otherOnly", Signature: "(cls)"},
+			},
+			wantEdges: 1,
+			wantTo:    "|Factory|Method|validate|",
+		},
+		{
+			name: "chained self attribute call does not match same class method",
+			functions: []parser.CodeElement{
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "run", Signature: "(self)", Calls: []string{"self.client.post", "this.db.save"}},
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "post", Signature: "(self)"},
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "save", Signature: "(self)"},
+			},
+			wantEdges: 0,
+		},
+		{
+			name: "self call from top-level function never matches class method or global function",
+			functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Function", Name: "main", Signature: "()", Calls: []string{"self.helper"}},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "helper", Signature: "()"},
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "helper", Signature: "(self)"},
+			},
+			wantEdges: 0,
+		},
+		{
+			name: "bare call inside class never guesses method in another class",
+			functions: []parser.CodeElement{
+				{File: "a.py", Scope: "A", Kind: "Method", Name: "run", Signature: "(self)", Calls: []string{"onlyInB"}},
+				{File: "a.py", Scope: "B", Kind: "Method", Name: "onlyInB", Signature: "(self)"},
+			},
+			wantEdges: 0,
+		},
+		{
+			name: "this-> and $this-> match same class only",
+			functions: []parser.CodeElement{
+				{File: "a.cpp", Scope: "A", Kind: "Method", Name: "run", Signature: "()", Calls: []string{"this->reset", "$this->otherOnly"}},
+				{File: "a.cpp", Scope: "A", Kind: "Method", Name: "reset", Signature: "()"},
+				{File: "a.cpp", Scope: "B", Kind: "Method", Name: "reset", Signature: "()"},
+				{File: "a.cpp", Scope: "B", Kind: "Method", Name: "otherOnly", Signature: "()"},
+			},
+			wantEdges: 1,
+			wantTo:    "|A|Method|reset|",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := BuildSemanticGraph(parser.ASTContext{Functions: tc.functions})
+			if len(g.Edges) != tc.wantEdges {
+				t.Fatalf("edges = %d, want %d: %+v", len(g.Edges), tc.wantEdges, g.Edges)
+			}
+			if tc.wantTo != "" {
+				nodeByID := map[string]SemanticNode{}
+				for _, n := range g.Nodes {
+					nodeByID[n.ID] = n
+				}
+				target := nodeByID[g.Edges[0].Target]
+				if !contains(target.Identity, tc.wantTo) {
+					t.Errorf("edge target identity = %q, want substring %q", target.Identity, tc.wantTo)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildSemanticGraph_ExactCaseAndNoVariableTargets(t *testing.T) {
+	ctx := parser.ASTContext{
+		Functions: []parser.CodeElement{
+			{File: "orders.py", Scope: "Engine", Kind: "Method", Name: "process", Signature: "(self)", Calls: []string{"Order", "order", "Helper"}},
+			{File: "orders.py", Scope: "", Kind: "Function", Name: "helper", Signature: "()"},
+		},
+		Variables: []parser.CodeElement{
+			{File: "orders.py", Scope: "Engine.process", Kind: "Variable", Name: "order"},
+			{File: "orders.py", Scope: "", Kind: "Variable", Name: "Order"},
+		},
+	}
+
+	g := BuildSemanticGraph(ctx)
+	if len(g.Edges) != 0 {
+		t.Fatalf("expected 0 edges (no variable targets, no case-insensitive match), got %d: %+v", len(g.Edges), g.Edges)
+	}
+}
