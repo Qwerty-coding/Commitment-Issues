@@ -243,6 +243,13 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 
 		// Resolve calls from functions in this file
 		symbols := table.SymbolsByFile[fPath]
+		kindsByScope := make(map[string]map[string]bool, len(symbols))
+		for _, s := range symbols {
+			if strings.EqualFold(s.Kind, "variable") {
+				continue
+			}
+			recordScopeKind(kindsByScope, s.Scope, s.Name, s.Kind)
+		}
 		for _, sym := range symbols {
 			if !callableKind(sym.Kind) || len(sym.Calls) == 0 {
 				continue
@@ -256,28 +263,48 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 					continue
 				}
 
-				// Check same-file callable symbols with exact case matching.
-				// Variables and non-callable declarations (e.g. Order vs order)
-				// are never valid call targets.
-				var sameScope []GlobalSymbol
-				var globalLocal []GlobalSymbol
-				for _, otherSym := range symbols {
-					if !callableKind(otherSym.Kind) || otherSym.Identity == sym.Identity || otherSym.Name != targetName {
-						continue
+				if isSelf {
+					// self/this/cls calls match a unique callable method in the
+					// nearest enclosing class scope only; never guess across
+					// classes, outer scopes, or files, and never link to a class.
+					classScope := nearestEnclosingClassScope(sym.Scope, kindsByScope)
+					if classScope != "" {
+						var matches []GlobalSymbol
+						for _, otherSym := range symbols {
+							if callableKind(otherSym.Kind) && otherSym.Identity != sym.Identity && otherSym.Name == targetName && otherSym.Scope == classScope {
+								matches = append(matches, otherSym)
+							}
+						}
+						if len(matches) == 1 {
+							targetSym := matches[0]
+							targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
+							addEdge(RepoEdge{
+								ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
+								Source: symNodeID,
+								Target: targetNodeID,
+								Type:   EdgeCallsLocal,
+								Label:  cleanCall,
+							})
+						}
 					}
-					if otherSym.Scope == sym.Scope {
-						sameScope = append(sameScope, otherSym)
-					}
-					if otherSym.Scope == "" {
-						globalLocal = append(globalLocal, otherSym)
-					}
+					continue
 				}
 
-				if isSelf {
-					// self/this/cls calls match a unique method in the exact same
-					// class scope only; never guess across classes or files.
-					if sym.Scope != "" && len(sameScope) == 1 {
-						targetSym := sameScope[0]
+				// Bare calls resolve lexically within the same file: nested
+				// inside caller, caller's scope, each parent scope, then top
+				// level. Stop at the first level with a match and skip if that
+				// level is ambiguous. Variables are excluded; Class targets are
+				// allowed for constructor calls like Order(); matching is exact case.
+				resolvedOrAmbiguous := false
+				for _, level := range lexicalScopeLevels(sym.Scope, sym.Name) {
+					var matches []GlobalSymbol
+					for _, otherSym := range symbols {
+						if repoCallTargetKind(otherSym.Kind) && otherSym.Identity != sym.Identity && otherSym.Name == targetName && otherSym.Scope == level {
+							matches = append(matches, otherSym)
+						}
+					}
+					if len(matches) == 1 {
+						targetSym := matches[0]
 						targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
 						addEdge(RepoEdge{
 							ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
@@ -286,46 +313,24 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 							Type:   EdgeCallsLocal,
 							Label:  cleanCall,
 						})
+						resolvedOrAmbiguous = true
+						break
 					}
+					if len(matches) > 1 {
+						resolvedOrAmbiguous = true
+						break
+					}
+				}
+				if resolvedOrAmbiguous {
 					continue
 				}
 
-				if len(sameScope) == 1 {
-					targetSym := sameScope[0]
-					targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
-					addEdge(RepoEdge{
-						ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
-						Source: symNodeID,
-						Target: targetNodeID,
-						Type:   EdgeCallsLocal,
-						Label:  cleanCall,
-					})
-					continue
-				}
-				if len(sameScope) > 1 {
-					continue
-				}
-				if len(globalLocal) == 1 {
-					targetSym := globalLocal[0]
-					targetNodeID := "sym__" + sanitizeID(fPath+"__"+targetSym.Identity)
-					addEdge(RepoEdge{
-						ID:     fmt.Sprintf("%s__CALLS__%s", symNodeID, targetNodeID),
-						Source: symNodeID,
-						Target: targetNodeID,
-						Type:   EdgeCallsLocal,
-						Label:  cleanCall,
-					})
-					continue
-				}
-				if len(globalLocal) > 1 {
-					continue
-				}
-
-				// Check explicitly imported files for a unique exported unscoped callable.
+				// Check explicitly imported files for a unique exported unscoped
+				// callable or class (e.g. Order()).
 				var importedMatches []GlobalSymbol
 				for _, targetFile := range importedFileList {
 					for _, targetSym := range table.SymbolsByFile[targetFile] {
-						if callableKind(targetSym.Kind) && targetSym.Exported && targetSym.Scope == "" && targetSym.Name == targetName {
+						if repoCallTargetKind(targetSym.Kind) && targetSym.Exported && targetSym.Scope == "" && targetSym.Name == targetName {
 							importedMatches = append(importedMatches, targetSym)
 						}
 					}
@@ -346,11 +351,11 @@ func BuildRepoGraph(files map[string]parser.ASTContext) RepoGraph {
 					continue
 				}
 
-				// Check global exported unscoped callables by exact name if unique.
+				// Check global exported unscoped callables or classes by exact name if unique.
 				candidates := table.SymbolsByName[strings.ToLower(targetName)]
 				var exportedCandidates []GlobalSymbol
 				for _, c := range candidates {
-					if callableKind(c.Kind) && c.Exported && c.Scope == "" && c.File != fPath && c.Name == targetName {
+					if repoCallTargetKind(c.Kind) && c.Exported && c.Scope == "" && c.File != fPath && c.Name == targetName {
 						exportedCandidates = append(exportedCandidates, c)
 					}
 				}

@@ -410,6 +410,121 @@ func parseCallTarget(raw string) (name string, isSelf bool) {
 	return trimmed, false
 }
 
+// isClassScopeKind reports whether a symbol kind introduces an enclosing class
+// scope that self/this/cls calls bind to.
+func isClassScopeKind(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "class", "struct", "interface", "enum", "trait", "module":
+		return true
+	default:
+		return false
+	}
+}
+
+// repoCallTargetKind reports whether a symbol kind can be the target of a bare
+// call in RepoGraph. It extends callableKind with Class so constructor calls
+// like Order() link to the class declaration while variables remain excluded.
+func repoCallTargetKind(kind string) bool {
+	return callableKind(kind) || strings.EqualFold(kind, "class")
+}
+
+func joinScope(parent, name string) string {
+	switch {
+	case parent == "":
+		return name
+	case name == "":
+		return parent
+	default:
+		return parent + "." + name
+	}
+}
+
+func recordScopeKind(kindsByScope map[string]map[string]bool, scope, name, kind string) {
+	full := joinScope(scope, name)
+	if full == "" {
+		return
+	}
+	if kindsByScope[full] == nil {
+		kindsByScope[full] = make(map[string]bool)
+	}
+	kindsByScope[full][strings.ToLower(kind)] = true
+}
+
+// scopeAncestors returns scope followed by each enclosing parent scope from
+// innermost to outermost (excluding top-level "").
+func scopeAncestors(scope string) []string {
+	var levels []string
+	curr := scope
+	for curr != "" {
+		levels = append(levels, curr)
+		idx := strings.LastIndex(curr, ".")
+		if idx < 0 {
+			break
+		}
+		curr = curr[:idx]
+	}
+	return levels
+}
+
+// lexicalScopeLevels returns the exact lexical lookup order for a bare call
+// made from (callerScope, callerName):
+//  1. declarations nested inside the caller (callerScope.callerName)
+//  2. caller's own scope (callerScope)
+//  3. each parent scope outward
+//  4. top level ("")
+func lexicalScopeLevels(callerScope, callerName string) []string {
+	nested := joinScope(callerScope, callerName)
+	levels := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	add := func(s string) {
+		if _, exists := seen[s]; exists {
+			return
+		}
+		seen[s] = struct{}{}
+		levels = append(levels, s)
+	}
+	if nested != "" {
+		add(nested)
+	}
+	for _, s := range scopeAncestors(callerScope) {
+		add(s)
+	}
+	add("")
+	return levels
+}
+
+// nearestEnclosingClassScope returns the innermost class-like scope enclosing
+// callerScope. If no explicit class declaration exists in the AST (e.g.
+// minimal fixtures), it falls back to the innermost ancestor not known to be a
+// callable function, method, or constructor.
+func nearestEnclosingClassScope(callerScope string, kindsByScope map[string]map[string]bool) string {
+	ancestors := scopeAncestors(callerScope)
+	for _, s := range ancestors {
+		for k := range kindsByScope[s] {
+			if isClassScopeKind(k) {
+				return s
+			}
+		}
+	}
+	for _, s := range ancestors {
+		kinds := kindsByScope[s]
+		if len(kinds) == 0 {
+			return s
+		}
+		onlyCallable := true
+		for k := range kinds {
+			if !callableKind(k) {
+				onlyCallable = false
+				break
+			}
+		}
+		if !onlyCallable {
+			return s
+		}
+	}
+	return ""
+}
+
 func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 	result := SemanticGraph{Nodes: []SemanticNode{}, Edges: []SemanticEdge{}}
 	nodeByKey := make(map[string]SemanticNode)
@@ -419,8 +534,10 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 	// name is ambiguous; we keep every candidate so edge resolution can be
 	// scope-aware instead of picking an arbitrary same-named method.
 	funcByName := make(map[string][]SemanticNode)
+	kindsByScope := make(map[string]map[string]bool, len(ctx.Functions))
 
 	for _, fn := range ctx.Functions {
+		recordScopeKind(kindsByScope, fn.Scope, fn.Name, fn.Kind)
 		node := SemanticNode{
 			ID:       semanticNodeIDFor(fn),
 			Name:     fn.Name,
@@ -452,7 +569,7 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 
 	// scopeByNodeID maps a callable node's ID to the exact scope it was
 	// declared in (its enclosing class/namespace/file), so call resolution
-	// matches methods in the same scope without cross-class or case guesses.
+	// matches lexically without cross-class or case guesses.
 	scopeByNodeID := make(map[string]string, len(ctx.Functions))
 	for _, fn := range ctx.Functions {
 		scopeByNodeID[semanticNodeIDFor(fn)] = fn.Scope
@@ -464,7 +581,6 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 			continue
 		}
 		sourceID := semanticNodeIDFor(fn)
-		callerScope := fn.Scope
 		for _, callName := range fn.Calls {
 			targetName, isSelf := parseCallTarget(callName)
 			if targetName == "" {
@@ -474,7 +590,7 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 			if len(candidates) == 0 {
 				continue
 			}
-			target, ok := resolveCallTarget(candidates, callerScope, scopeByNodeID, isSelf)
+			target, ok := resolveCallTarget(candidates, fn.Scope, fn.Name, scopeByNodeID, kindsByScope, isSelf)
 			if !ok {
 				// Unresolved or ambiguous call: skip rather than draw a false
 				// edge between unrelated classes.
@@ -501,49 +617,44 @@ func BuildSemanticGraph(ctx parser.ASTContext) SemanticGraph {
 	return result
 }
 
-// resolveCallTarget picks the callee for a call made from callerScope.
+// resolveCallTarget picks the callee for a call made from (callerScope, callerName).
 //   - For direct self/this/cls calls (isSelf == true), only a unique candidate
-//     in the exact same non-empty class scope matches; never guess across
-//     classes or fall back to unscoped functions.
-//   - For bare calls (isSelf == false), resolution prefers a unique candidate
-//     in the caller's exact scope, then falls back only to a unique unscoped
-//     (file/module-level) callable — never to a method inside another class.
-func resolveCallTarget(candidates []SemanticNode, callerScope string, scopeByNodeID map[string]string, isSelf bool) (SemanticNode, bool) {
+//     in the nearest enclosing class scope matches; never guess across classes
+//     or fall back to outer/top-level scopes.
+//   - For bare calls (isSelf == false), resolution walks lexically: nested
+//     inside caller, caller's scope, each parent scope, then top level ("").
+//     It stops at the first level with a match and skips if ambiguous.
+func resolveCallTarget(candidates []SemanticNode, callerScope, callerName string, scopeByNodeID map[string]string, kindsByScope map[string]map[string]bool, isSelf bool) (SemanticNode, bool) {
 	if isSelf {
-		if callerScope == "" {
+		classScope := nearestEnclosingClassScope(callerScope, kindsByScope)
+		if classScope == "" {
 			return SemanticNode{}, false
 		}
-		var sameScope []SemanticNode
+		var matches []SemanticNode
 		for _, c := range candidates {
-			if scopeByNodeID[c.ID] == callerScope {
-				sameScope = append(sameScope, c)
+			if scopeByNodeID[c.ID] == classScope {
+				matches = append(matches, c)
 			}
 		}
-		if len(sameScope) == 1 {
-			return sameScope[0], true
+		if len(matches) == 1 {
+			return matches[0], true
 		}
 		return SemanticNode{}, false
 	}
 
-	var sameScope []SemanticNode
-	var globalScope []SemanticNode
-	for _, c := range candidates {
-		cScope := scopeByNodeID[c.ID]
-		if cScope == callerScope {
-			sameScope = append(sameScope, c)
+	for _, level := range lexicalScopeLevels(callerScope, callerName) {
+		var matches []SemanticNode
+		for _, c := range candidates {
+			if scopeByNodeID[c.ID] == level {
+				matches = append(matches, c)
+			}
 		}
-		if cScope == "" {
-			globalScope = append(globalScope, c)
+		if len(matches) == 1 {
+			return matches[0], true
 		}
-	}
-	if len(sameScope) == 1 {
-		return sameScope[0], true
-	}
-	if len(sameScope) > 1 {
-		return SemanticNode{}, false
-	}
-	if len(globalScope) == 1 {
-		return globalScope[0], true
+		if len(matches) > 1 {
+			return SemanticNode{}, false
+		}
 	}
 	return SemanticNode{}, false
 }

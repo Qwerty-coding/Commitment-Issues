@@ -188,3 +188,141 @@ func TestBuildSemanticGraph_ExactCaseAndNoVariableTargets(t *testing.T) {
 		t.Fatalf("expected 0 edges (no variable targets, no case-insensitive match), got %d: %+v", len(g.Edges), g.Edges)
 	}
 }
+
+func TestBuildSemanticGraph_BareCallLexicalResolution(t *testing.T) {
+	t.Run("prefers nested function inside caller over caller scope and top level", func(t *testing.T) {
+		ctx := parser.ASTContext{
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Class", Name: "Engine"},
+				{File: "a.py", Scope: "Engine", Kind: "Method", Name: "run", Signature: "(self)", Calls: []string{"helper"}},
+				{File: "a.py", Scope: "Engine.run", Kind: "Method", Name: "helper", Signature: "()"},
+				{File: "a.py", Scope: "Engine", Kind: "Method", Name: "helper", Signature: "(self)"},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "helper", Signature: "()"},
+			},
+		}
+		g := BuildSemanticGraph(ctx)
+		if len(g.Edges) != 1 {
+			t.Fatalf("expected 1 edge, got %d: %+v", len(g.Edges), g.Edges)
+		}
+		nodeByID := map[string]SemanticNode{}
+		for _, n := range g.Nodes {
+			nodeByID[n.ID] = n
+		}
+		if got := nodeByID[g.Edges[0].Target].Identity; !contains(got, "|Engine.run|Method|helper|") {
+			t.Errorf("expected nested Engine.run.helper, got %q", got)
+		}
+	})
+
+	t.Run("walks caller scope then parent scope then top level", func(t *testing.T) {
+		ctx := parser.ASTContext{
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Function", Name: "outer"},
+				{File: "a.py", Scope: "outer", Kind: "Function", Name: "parentOnly"},
+				{File: "a.py", Scope: "outer", Kind: "Function", Name: "mid"},
+				{File: "a.py", Scope: "outer.mid", Kind: "Function", Name: "inner", Calls: []string{"parentOnly", "topOnly"}},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "parentOnly"},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "topOnly"},
+			},
+		}
+		g := BuildSemanticGraph(ctx)
+		if len(g.Edges) != 2 {
+			t.Fatalf("expected 2 edges, got %d: %+v", len(g.Edges), g.Edges)
+		}
+		nodeByID := map[string]SemanticNode{}
+		for _, n := range g.Nodes {
+			nodeByID[n.ID] = n
+		}
+		targets := map[string]bool{}
+		for _, e := range g.Edges {
+			targets[nodeByID[e.Target].Identity] = true
+		}
+		if !targets["a.py|outer|Function|parentOnly|"] {
+			t.Errorf("expected parent-scope outer.parentOnly, got %v", targets)
+		}
+		if !targets["a.py||Function|topOnly|"] {
+			t.Errorf("expected top-level topOnly, got %v", targets)
+		}
+	})
+
+	t.Run("stops and skips when first matching level is ambiguous", func(t *testing.T) {
+		ctx := parser.ASTContext{
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Function", Name: "outer", Calls: []string{"dup"}},
+				{File: "a.py", Scope: "outer", Kind: "Function", Name: "dup", Signature: "(x)"},
+				{File: "a.py", Scope: "outer", Kind: "Function", Name: "dup", Signature: "(x, y)"},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "dup", Signature: "()"},
+			},
+		}
+		g := BuildSemanticGraph(ctx)
+		if len(g.Edges) != 0 {
+			t.Fatalf("ambiguous first matching level must stop without falling back to outer scope; got %+v", g.Edges)
+		}
+	})
+}
+
+func TestBuildSemanticGraph_NestedFunctionAndArrowSelfCalls(t *testing.T) {
+	t.Run("arrow inside method resolves this call against enclosing class", func(t *testing.T) {
+		ctx := parser.ASTContext{
+			Functions: []parser.CodeElement{
+				{File: "svc.ts", Scope: "", Kind: "Class", Name: "Service"},
+				{File: "svc.ts", Scope: "Service", Kind: "Method", Name: "run", Signature: "()"},
+				{File: "svc.ts", Scope: "Service.run", Kind: "Function", Name: "cb", Signature: "()", Calls: []string{"this.helper"}},
+				{File: "svc.ts", Scope: "Service", Kind: "Method", Name: "helper", Signature: "()"},
+				{File: "svc.ts", Scope: "Other", Kind: "Class", Name: "Other"},
+				{File: "svc.ts", Scope: "Other", Kind: "Method", Name: "helper", Signature: "()"},
+			},
+		}
+		g := BuildSemanticGraph(ctx)
+		if len(g.Edges) != 1 {
+			t.Fatalf("expected 1 edge, got %d: %+v", len(g.Edges), g.Edges)
+		}
+		nodeByID := map[string]SemanticNode{}
+		for _, n := range g.Nodes {
+			nodeByID[n.ID] = n
+		}
+		if got := nodeByID[g.Edges[0].Target].Identity; !contains(got, "|Service|Method|helper|") {
+			t.Errorf("expected Service.helper, got %q", got)
+		}
+	})
+
+	t.Run("nested function inside nested class binds only to nearest class", func(t *testing.T) {
+		ctx := parser.ASTContext{
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Class", Name: "Outer"},
+				{File: "a.py", Scope: "Outer", Kind: "Method", Name: "helper", Signature: "(self)"},
+				{File: "a.py", Scope: "Outer", Kind: "Method", Name: "outerOnly", Signature: "(self)"},
+				{File: "a.py", Scope: "Outer", Kind: "Class", Name: "Inner"},
+				{File: "a.py", Scope: "Outer.Inner", Kind: "Method", Name: "run", Signature: "(self)"},
+				{File: "a.py", Scope: "Outer.Inner.run", Kind: "Method", Name: "innerFn", Signature: "()", Calls: []string{"self.helper", "self.outerOnly"}},
+				{File: "a.py", Scope: "Outer.Inner", Kind: "Method", Name: "helper", Signature: "(self)"},
+			},
+		}
+		g := BuildSemanticGraph(ctx)
+		if len(g.Edges) != 1 {
+			t.Fatalf("expected 1 edge (Inner.helper only, not Outer.outerOnly), got %d: %+v", len(g.Edges), g.Edges)
+		}
+		nodeByID := map[string]SemanticNode{}
+		for _, n := range g.Nodes {
+			nodeByID[n.ID] = n
+		}
+		if got := nodeByID[g.Edges[0].Target].Identity; !contains(got, "|Outer.Inner|Method|helper|") {
+			t.Errorf("expected Outer.Inner.helper, got %q", got)
+		}
+	})
+
+	t.Run("nested function inside top-level function does not match class method", func(t *testing.T) {
+		ctx := parser.ASTContext{
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Function", Name: "outer"},
+				{File: "a.py", Scope: "outer", Kind: "Method", Name: "inner", Calls: []string{"self.helper"}},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "helper"},
+				{File: "a.py", Scope: "", Kind: "Class", Name: "SomeClass"},
+				{File: "a.py", Scope: "SomeClass", Kind: "Method", Name: "helper"},
+			},
+		}
+		g := BuildSemanticGraph(ctx)
+		if len(g.Edges) != 0 {
+			t.Fatalf("expected 0 edges (no enclosing class), got %+v", g.Edges)
+		}
+	})
+}

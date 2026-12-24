@@ -340,3 +340,150 @@ func TestBuildRepoGraph_BareCallDoesNotMatchOtherClassMethod(t *testing.T) {
 	}
 }
 
+func TestBuildRepoGraph_BareCallLexicalResolution(t *testing.T) {
+	files := map[string]parser.ASTContext{
+		"a.py": {
+			Language: "python",
+			Functions: []parser.CodeElement{
+				{File: "a.py", Scope: "", Kind: "Function", Name: "outer", Line: 1, Calls: []string{"shadow", "dup"}},
+				{File: "a.py", Scope: "outer", Kind: "Method", Name: "shadow", Line: 2},
+				{File: "a.py", Scope: "outer", Kind: "Method", Name: "parentOnly", Line: 4},
+				{File: "a.py", Scope: "outer", Kind: "Method", Name: "mid", Line: 5},
+				{File: "a.py", Scope: "outer.mid", Kind: "Method", Name: "inner", Line: 6, Calls: []string{"parentOnly", "topOnly"}},
+				{File: "a.py", Scope: "outer", Kind: "Method", Name: "dup", Line: 8, Signature: "(a)"},
+				{File: "a.py", Scope: "outer", Kind: "Method", Name: "dup", Line: 9, Signature: "(a, b)"},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "shadow", Line: 15},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "parentOnly", Line: 16},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "dup", Line: 17},
+				{File: "a.py", Scope: "", Kind: "Function", Name: "topOnly", Line: 18},
+			},
+		},
+	}
+
+	g := semantic.BuildRepoGraph(files)
+	nodeByID := map[string]semantic.RepoNode{}
+	for _, n := range g.Nodes {
+		nodeByID[n.ID] = n
+	}
+
+	edges := map[string]string{}
+	for _, e := range g.Edges {
+		if e.Type == semantic.EdgeCallsLocal || e.Type == semantic.EdgeCallsCross {
+			src := nodeByID[e.Source]
+			tgt := nodeByID[e.Target]
+			edges[src.Name+"->"+e.Label] = tgt.Identity
+		}
+	}
+
+	if got := edges["outer->shadow"]; got != "a.py|outer|Method|shadow|" {
+		t.Errorf("outer->shadow = %q, want nested a.py|outer|Method|shadow|", got)
+	}
+	if _, exists := edges["outer->dup"]; exists {
+		t.Errorf("outer->dup must be skipped when nested level is ambiguous, got %q", edges["outer->dup"])
+	}
+	if got := edges["inner->parentOnly"]; got != "a.py|outer|Method|parentOnly|" {
+		t.Errorf("inner->parentOnly = %q, want parent a.py|outer|Method|parentOnly|", got)
+	}
+	if got := edges["inner->topOnly"]; got != "a.py||Function|topOnly|" {
+		t.Errorf("inner->topOnly = %q, want top-level a.py||Function|topOnly|", got)
+	}
+}
+
+func TestBuildRepoGraph_NestedFunctionAndArrowSelfCalls(t *testing.T) {
+	files := map[string]parser.ASTContext{
+		"svc.ts": {
+			Language: "typescript",
+			Functions: []parser.CodeElement{
+				{File: "svc.ts", Scope: "", Kind: "Class", Name: "Outer", Line: 1},
+				{File: "svc.ts", Scope: "Outer", Kind: "Method", Name: "helper", Line: 2},
+				{File: "svc.ts", Scope: "Outer", Kind: "Method", Name: "outerOnly", Line: 3},
+				{File: "svc.ts", Scope: "Outer", Kind: "Class", Name: "Inner", Line: 4},
+				{File: "svc.ts", Scope: "Outer.Inner", Kind: "Method", Name: "run", Line: 5},
+				{File: "svc.ts", Scope: "Outer.Inner.run", Kind: "Function", Name: "cb", Line: 6, Calls: []string{"this.helper", "this.outerOnly"}},
+				{File: "svc.ts", Scope: "Outer.Inner", Kind: "Method", Name: "helper", Line: 8},
+				{File: "svc.ts", Scope: "", Kind: "Function", Name: "top", Line: 12},
+				{File: "svc.ts", Scope: "top", Kind: "Function", Name: "nested", Line: 13, Calls: []string{"self.helper"}},
+			},
+		},
+	}
+
+	g := semantic.BuildRepoGraph(files)
+	nodeByID := map[string]semantic.RepoNode{}
+	for _, n := range g.Nodes {
+		nodeByID[n.ID] = n
+	}
+
+	var callEdges []semantic.RepoEdge
+	for _, e := range g.Edges {
+		if e.Type == semantic.EdgeCallsLocal || e.Type == semantic.EdgeCallsCross {
+			callEdges = append(callEdges, e)
+		}
+	}
+	if len(callEdges) != 1 {
+		t.Fatalf("expected 1 call edge (cb -> Outer.Inner.helper), got %d: %+v", len(callEdges), callEdges)
+	}
+	if got := nodeByID[callEdges[0].Target].Identity; got != "svc.ts|Outer.Inner|Method|helper|" {
+		t.Errorf("target = %q, want svc.ts|Outer.Inner|Method|helper|", got)
+	}
+}
+
+func TestBuildRepoGraph_ConstructorCallLinksToClassButNotVariable(t *testing.T) {
+	files := map[string]parser.ASTContext{
+		"models.py": {
+			Language: "python",
+			Functions: []parser.CodeElement{
+				{File: "models.py", Scope: "", Kind: "Class", Name: "Order", Line: 1},
+			},
+		},
+		"service.py": {
+			Language: "python",
+			Imports: []parser.CodeElement{
+				{Content: "from models import Order", Line: 1},
+			},
+			Functions: []parser.CodeElement{
+				{File: "service.py", Scope: "", Kind: "Class", Name: "LocalItem", Line: 3},
+				{File: "service.py", Scope: "Engine", Kind: "Method", Name: "process", Line: 6, Calls: []string{"Order", "order", "LocalItem", "localitem", "self.LocalItem"}},
+				{File: "service.py", Scope: "", Kind: "Class", Name: "Engine", Line: 5},
+			},
+			Variables: []parser.CodeElement{
+				{File: "service.py", Scope: "Engine.process", Kind: "Variable", Name: "order", Line: 7},
+				{File: "service.py", Scope: "Engine.process", Kind: "Variable", Name: "Order", Line: 8},
+				{File: "service.py", Scope: "Engine.process", Kind: "Variable", Name: "localitem", Line: 9},
+			},
+		},
+	}
+
+	g := semantic.BuildRepoGraph(files)
+	nodeByID := map[string]semantic.RepoNode{}
+	for _, n := range g.Nodes {
+		nodeByID[n.ID] = n
+	}
+
+	got := map[string]semantic.RepoEdge{}
+	for _, e := range g.Edges {
+		if e.Type == semantic.EdgeCallsLocal || e.Type == semantic.EdgeCallsCross {
+			got[e.Label] = e
+		}
+	}
+
+	if len(got) != 2 {
+		t.Fatalf("expected 2 class call edges (Order cross-file, LocalItem local), got %d: %+v", len(got), got)
+	}
+
+	orderEdge, ok := got["Order"]
+	if !ok || orderEdge.Type != semantic.EdgeCallsCross {
+		t.Fatalf("expected cross-file CALLS_CROSS for Order(), got %+v", orderEdge)
+	}
+	if tgt := nodeByID[orderEdge.Target]; tgt.Kind != "class" || tgt.File != "models.py" || tgt.Name != "Order" {
+		t.Errorf("Order() target = %+v, want models.py class Order", tgt)
+	}
+
+	localEdge, ok := got["LocalItem"]
+	if !ok || localEdge.Type != semantic.EdgeCallsLocal {
+		t.Fatalf("expected local CALLS for LocalItem(), got %+v", localEdge)
+	}
+	if tgt := nodeByID[localEdge.Target]; tgt.Kind != "class" || tgt.File != "service.py" || tgt.Name != "LocalItem" {
+		t.Errorf("LocalItem() target = %+v, want service.py class LocalItem", tgt)
+	}
+}
+
