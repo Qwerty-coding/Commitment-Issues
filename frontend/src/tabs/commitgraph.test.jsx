@@ -439,7 +439,7 @@ describe('Commitgraph Tab', () => {
     expect(conflictOptions[2].textContent).toContain('OrderEngine')
     expect(conflictOptions[2].textContent).toContain('(0 connections)')
 
-    // Select the class -> shows class methods list + side-by-side diff (no empty box).
+    // Select the class -> shows class header and method list only (no full-class diff).
     fireEvent.change(selector, { target: { value: 'cls_engine' } })
     const methodsRegion = screen.getByRole('region', { name: /Methods in OrderEngine/i })
     expect(within(methodsRegion).getByText('process_order')).toBeInTheDocument()
@@ -447,16 +447,22 @@ describe('Commitgraph Tab', () => {
     expect(within(methodsRegion).getByText('Signature changed')).toBeInTheDocument()
     expect(within(methodsRegion).getByText('L86')).toBeInTheDocument()
     expect(within(methodsRegion).getByText('validate')).toBeInTheDocument()
-    expect(screen.getByRole('region', { name: /Ours vs Theirs diff/i })).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: /Ours vs Theirs diff/i })).not.toBeInTheDocument()
+    const panel = screen.getByRole('region', { name: /Function details/i })
+    expect(within(panel).queryByText('class OrderEngine:')).not.toBeInTheDocument()
+    expect(within(panel).getByText(/Select a method to inspect its Ours vs Theirs diff/i)).toBeInTheDocument()
 
-    // Clicking a method centers the graph on it.
-    fireEvent.click(within(methodsRegion).getByRole('button', { name: /process_order/i }))
+    // Clicking a changed method centers the graph on it and shows its Ours/Theirs diff in the side panel.
+    fireEvent.click(within(methodsRegion).getByRole('button', { name: /apply_discount/i }))
     const centerCol = screen.getByLabelText('Selected function')
-    expect(within(centerCol).getByText('process_order')).toBeInTheDocument()
-    expect(within(centerCol).getByText('L42')).toBeInTheDocument()
-    const calleesCol = screen.getByLabelText('Callees')
-    expect(within(calleesCol).getByText('apply_discount')).toBeInTheDocument()
-    expect(within(calleesCol).getByText('Signature changed')).toBeInTheDocument()
+    expect(within(centerCol).getByText('apply_discount')).toBeInTheDocument()
+    expect(within(centerCol).getByText('L86')).toBeInTheDocument()
+    expect(within(centerCol).getByText('Signature changed')).toBeInTheDocument()
+    const callersCol = screen.getByLabelText('Callers')
+    expect(within(callersCol).getByText('process_order')).toBeInTheDocument()
+    const methodDiff = within(panel).getByRole('region', { name: /Ours vs Theirs diff/i })
+    expect(within(methodDiff).getByText('def apply_discount(self, order): return 0')).toBeInTheDocument()
+    expect(within(methodDiff).getByText('def apply_discount(self, order, ctx=None): return 1')).toBeInTheDocument()
   })
 
   it('replaces empty box with side-by-side Ours vs Theirs diff for a connected variable too', async () => {

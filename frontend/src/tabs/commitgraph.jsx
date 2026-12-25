@@ -466,7 +466,7 @@ function StatusBadge({ statusKey, label, size = 'sm' }) {
   )
 }
 
-function SideBySideDiff({ node, fallbackContent }) {
+function SideBySideDiff({ node, fallbackContent, compact = false }) {
   const ours = node?.ourCode || ''
   const theirs = node?.theirCode || ''
   const base = node?.baseCode || ''
@@ -519,7 +519,11 @@ function SideBySideDiff({ node, fallbackContent }) {
   }
 
   return (
-    <div className="cg-diff-grid" role="region" aria-label="Ours vs Theirs diff">
+    <div
+      className={`cg-diff-grid${compact ? ' is-compact' : ''}`}
+      role="region"
+      aria-label="Ours vs Theirs diff"
+    >
       <div className="cg-diff-pane">
         <div className="cg-diff-pane-header">
           <span>Ours</span>
@@ -1216,25 +1220,27 @@ function Commitgraph() {
                   )}
                 </div>
                 <span className="cg-detail-note">
-                  {neighborhood.hasConnections
-                    ? 'Variable diff view'
-                    : 'No callers or callees — showing side-by-side diff'}
+                  {neighborhood.center.isClass
+                    ? 'Class view — click a method to inspect and center'
+                    : neighborhood.hasConnections
+                      ? 'Variable diff view'
+                      : 'No callers or callees — showing side-by-side diff'}
                 </span>
               </div>
 
-              {neighborhood.center.isClass && (
+              {neighborhood.center.isClass ? (
                 <ClassMethodsList
                   classNode={neighborhood.center}
                   methods={centerClassMethods}
                   model={model}
                   onSelectMethod={handleCenterOnNode}
                 />
+              ) : (
+                <SideBySideDiff
+                  node={neighborhood.center}
+                  fallbackContent={centerEnrichment.astContent}
+                />
               )}
-
-              <SideBySideDiff
-                node={neighborhood.center}
-                fallbackContent={centerEnrichment.astContent}
-              />
             </div>
           )}
 
@@ -1350,7 +1356,29 @@ function Commitgraph() {
             />
           )}
 
-          {codeTabs.length > 0 ? (
+          {inspectedNode.isClass ? (
+            <div className="cg-code-missing">
+              Select a method to inspect its Ours vs Theirs diff.
+            </div>
+          ) : showDiffView && inspectedNode.id === neighborhood.center.id ? (
+            <div className="cg-code-missing">
+              Showing Ours vs Theirs diff in the main view.
+            </div>
+          ) : inspectedNode.ourCode || inspectedNode.theirCode ? (
+            <div className="cg-code-section">
+              <SideBySideDiff
+                node={inspectedNode}
+                fallbackContent={inspectedEnrichment.astContent}
+                compact
+              />
+              {inspectedNode.baseCode && (
+                <details className="cg-base-details">
+                  <summary>Base</summary>
+                  <pre className="cg-code-block">{inspectedNode.baseCode}</pre>
+                </details>
+              )}
+            </div>
+          ) : codeTabs.length > 0 ? (
             <div className="cg-code-section">
               <div className="cg-code-tabs" role="tablist" aria-label="Code versions">
                 {codeTabs.map((tab) => (
