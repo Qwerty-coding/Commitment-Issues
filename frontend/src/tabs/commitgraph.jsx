@@ -872,7 +872,8 @@ function Commitgraph() {
   }, [neighborhood, activeInspectedId, showDiffView])
 
   useLayoutEffect(() => {
-    measureAndFit()
+    const rafId = requestAnimationFrame(() => measureAndFit())
+    return () => cancelAnimationFrame(rafId)
   }, [measureAndFit, fitScale, activeRootId, depth, neighborhood.visibleIds, model])
 
   useEffect(() => {
