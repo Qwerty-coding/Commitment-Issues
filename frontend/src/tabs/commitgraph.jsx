@@ -235,7 +235,70 @@ function buildGraphModel(rawGraph) {
     (outgoing.get(id)?.length || 0) +
     (selfLoops.has(id) ? 1 : 0)
 
-  return { nodes, nodeById, edges, incoming, outgoing, selfLoops, connectionCount }
+  const classesByScope = new Map()
+  nodes.forEach((n) => {
+    if (!n.isClass) return
+    const fullScope = n.scope ? `${n.scope}.${n.displayName}` : n.displayName
+    const key = `${n.file}\0${fullScope}`
+    if (!classesByScope.has(key)) classesByScope.set(key, [])
+    classesByScope.get(key).push(n.id)
+  })
+
+  const classMemberEdges = new Map()
+  if (classesByScope.size > 0) {
+    const addEdgeToClass = (classId, edgeKey) => {
+      let set = classMemberEdges.get(classId)
+      if (!set) {
+        set = new Set()
+        classMemberEdges.set(classId, set)
+      }
+      set.add(edgeKey)
+    }
+    const ownersByNodeId = new Map()
+    nodes.forEach((n) => {
+      const owners = []
+      if (n.isClass) owners.push(n.id)
+      if (n.scope) {
+        const parts = n.scope.split('.')
+        let prefix = ''
+        for (let i = 0; i < parts.length; i += 1) {
+          prefix = prefix ? `${prefix}.${parts[i]}` : parts[i]
+          const matches = classesByScope.get(`${n.file}\0${prefix}`)
+          if (matches) owners.push(...matches)
+        }
+      }
+      if (owners.length > 0) ownersByNodeId.set(n.id, owners)
+    })
+    edges.forEach((edge, idx) => {
+      const srcOwners = ownersByNodeId.get(edge.source)
+      if (srcOwners) srcOwners.forEach((cid) => addEdgeToClass(cid, idx))
+      const tgtOwners = ownersByNodeId.get(edge.target)
+      if (tgtOwners) tgtOwners.forEach((cid) => addEdgeToClass(cid, idx))
+    })
+    selfLoops.forEach((id) => {
+      const owners = ownersByNodeId.get(id)
+      if (owners) owners.forEach((cid) => addEdgeToClass(cid, `self\0${id}`))
+    })
+  }
+
+  const selectorConnectionCount = (id) => {
+    const node = nodeById.get(id)
+    if (node?.isClass) {
+      return classMemberEdges.get(id)?.size || 0
+    }
+    return connectionCount(id)
+  }
+
+  return {
+    nodes,
+    nodeById,
+    edges,
+    incoming,
+    outgoing,
+    selfLoops,
+    connectionCount,
+    selectorConnectionCount,
+  }
 }
 
 function getClassMethods(classNode, model) {
@@ -284,7 +347,7 @@ function enrichNodeFromAnalysis(node, analysisList) {
   const empty = {
     scope: node?.scope || '',
     signature: node?.signature || '',
-    endLine: 0,
+    endLine: node?.endLine > (node?.line || 0) ? node.endLine : 0,
     astContent: '',
     matchedCollision: null,
     matchedRegion: null,
@@ -736,8 +799,8 @@ function Commitgraph() {
 
   const selectorGroups = useMemo(() => {
     const sortNodes = (a, b) => {
-      const aCount = model.connectionCount(a.id)
-      const bCount = model.connectionCount(b.id)
+      const aCount = model.selectorConnectionCount(a.id)
+      const bCount = model.selectorConnectionCount(b.id)
       const aConnected = aCount > 0 ? 1 : 0
       const bConnected = bCount > 0 ? 1 : 0
       if (aConnected !== bConnected) return bConnected - aConnected
@@ -1049,7 +1112,7 @@ function Commitgraph() {
   const totalCallersShown = neighborhood.callerLevels.reduce((acc, l) => acc + l.ids.length, 0)
   const totalCalleesShown = neighborhood.calleeLevels.reduce((acc, l) => acc + l.ids.length, 0)
   const formatOptionLabel = (n) =>
-    `[${n.statusLabel}] ${n.displayName}${n.file ? ` — ${n.file}` : ''} (${formatConnectionCount(model.connectionCount(n.id))})`
+    `[${n.statusLabel}] ${n.displayName}${n.file ? ` — ${n.file}` : ''} (${formatConnectionCount(model.selectorConnectionCount(n.id))})`
 
   return (
     <div className="cg-page">
@@ -1392,7 +1455,9 @@ function Commitgraph() {
             </div>
           ) : showDiffView && inspectedNode.id === neighborhood.center.id ? (
             <div className="cg-code-missing">
-              Showing Ours vs Theirs diff in the main view.
+              {inspectedNode.kindLower === 'method' && inspectedNode.statusKey === 'unchanged'
+                ? 'Unchanged, so there is no diff to show.'
+                : 'Showing Ours vs Theirs diff in the main view.'}
             </div>
           ) : inspectedNode.ourCode || inspectedNode.theirCode ? (
             <div className="cg-code-section">

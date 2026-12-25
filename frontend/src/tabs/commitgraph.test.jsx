@@ -426,18 +426,19 @@ describe('Commitgraph Tab', () => {
     renderGraph()
     await waitFor(() => expect(screen.getByLabelText('Selected conflict')).toBeInTheDocument())
 
-    // Dropdown lists connected conflicts first with connection counts and full hover title.
+    // Dropdown counts class members' distinct connections (without double-counting internal edges).
     const selector = screen.getByLabelText('Selected conflict')
     expect(selector).toHaveAttribute('title', expect.stringContaining('(2 connections)'))
     const conflictOptions = Array.from(selector.querySelectorAll('optgroup[label="Conflicts"] option'))
-    expect(conflictOptions[0].textContent).toContain('process_order')
+    expect(conflictOptions[0].textContent).toContain('OrderEngine')
     expect(conflictOptions[0].textContent).toContain('(2 connections)')
     expect(conflictOptions[0]).toHaveAttribute('title', conflictOptions[0].textContent)
-    expect(conflictOptions[1].textContent).toContain('apply_discount')
-    expect(conflictOptions[1].textContent).toContain('Signature changed')
-    expect(conflictOptions[1].textContent).toContain('(1 connection)')
-    expect(conflictOptions[2].textContent).toContain('OrderEngine')
-    expect(conflictOptions[2].textContent).toContain('(0 connections)')
+    expect(conflictOptions[1].textContent).toContain('process_order')
+    expect(conflictOptions[1].textContent).toContain('(2 connections)')
+    expect(conflictOptions[1]).toHaveAttribute('title', conflictOptions[1].textContent)
+    expect(conflictOptions[2].textContent).toContain('apply_discount')
+    expect(conflictOptions[2].textContent).toContain('Signature changed')
+    expect(conflictOptions[2].textContent).toContain('(1 connection)')
 
     // Select the class -> shows class header and method list only (no full-class diff).
     fireEvent.change(selector, { target: { value: 'cls_engine' } })
@@ -506,5 +507,150 @@ describe('Commitgraph Tab', () => {
     const diffRegion = screen.getByRole('region', { name: /Ours vs Theirs diff/i })
     expect(within(diffRegion).getByText('const API_URL = "https://a.example"')).toBeInTheDocument()
     expect(within(diffRegion).getByText('const API_URL = "https://b.example"')).toBeInTheDocument()
+  })
+
+  it('counts nested members, external edges, self-loops, and isolates classes by file in dropdown', async () => {
+    const scopedGraph = {
+      nodes: [
+        { data: { id: 'file__a_py', label: 'a.py', kind: 'file', status: 'file' } },
+        { data: { id: 'file__b_py', label: 'b.py', kind: 'file', status: 'file' } },
+        {
+          data: {
+            id: 'cls_a',
+            label: 'Class: Service (L1)',
+            kind: 'Class',
+            status: 'collision',
+            parent: 'file__a_py',
+            line: 1,
+            end_line: 40,
+            scope: '',
+          },
+        },
+        {
+          data: {
+            id: 'cls_b',
+            label: 'Class: Service (L1)',
+            kind: 'Class',
+            status: 'collision',
+            parent: 'file__b_py',
+            line: 1,
+            end_line: 20,
+            scope: '',
+          },
+        },
+        {
+          data: {
+            id: 'm_a1',
+            label: 'Method: run (L5)',
+            kind: 'Method',
+            status: 'unchanged',
+            parent: 'file__a_py',
+            line: 5,
+            scope: 'Service',
+          },
+        },
+        {
+          data: {
+            id: 'm_a_inner',
+            label: 'Method: helper (L15)',
+            kind: 'Method',
+            status: 'unchanged',
+            parent: 'file__a_py',
+            line: 15,
+            scope: 'Service.Inner',
+          },
+        },
+        {
+          data: {
+            id: 'fn_ext',
+            label: 'Function: ext (L50)',
+            kind: 'Function',
+            status: 'unchanged',
+            parent: 'file__a_py',
+            line: 50,
+            scope: '',
+          },
+        },
+      ],
+      edges: [
+        { data: { id: 'e_int', source: 'm_a1', target: 'm_a_inner', type: 'CALLS' } },
+        { data: { id: 'e_ext', source: 'm_a1', target: 'fn_ext', type: 'CALLS' } },
+        { data: { id: 'e_self', source: 'm_a_inner', target: 'm_a_inner', type: 'CALLS' } },
+      ],
+    }
+
+    globalThis.fetch = vi.fn((url) => {
+      if (String(url).includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: scopedGraph }) })
+    })
+
+    renderGraph()
+    await waitFor(() => expect(screen.getByLabelText('Selected conflict')).toBeInTheDocument())
+
+    const selector = screen.getByLabelText('Selected conflict')
+    const conflictOptions = Array.from(selector.querySelectorAll('optgroup[label="Conflicts"] option'))
+    expect(conflictOptions[0].textContent).toContain('Service — a.py (3 connections)')
+    expect(conflictOptions[1].textContent).toContain('Service — b.py (0 connections)')
+
+    // Class header displays real working-tree line range from end_line.
+    fireEvent.change(selector, { target: { value: 'cls_a' } })
+    expect(screen.getByText('L1–40')).toBeInTheDocument()
+  })
+
+  it('shows unchanged message in side panel for an unconnected unchanged method while keeping diff note for conflicts', async () => {
+    const graphWithUnchangedMethod = {
+      nodes: [
+        { data: { id: 'file__orders_py', label: 'orders.py', kind: 'file', status: 'file' } },
+        {
+          data: {
+            id: 'm_audit',
+            label: 'Method: audit_hook (L312)',
+            kind: 'Method',
+            status: 'unchanged',
+            parent: 'file__orders_py',
+            line: 312,
+            end_line: 331,
+            scope: 'Engine',
+          },
+        },
+        {
+          data: {
+            id: 'v_flag',
+            label: 'Variable: ENABLE_AUDIT (L5)',
+            kind: 'Variable',
+            status: 'collision',
+            parent: 'file__orders_py',
+            line: 5,
+            our_code: 'ENABLE_AUDIT = True',
+            their_code: 'ENABLE_AUDIT = False',
+          },
+        },
+      ],
+      edges: [],
+    }
+
+    globalThis.fetch = vi.fn((url) => {
+      if (String(url).includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ success: true, data: graphWithUnchangedMethod }),
+      })
+    })
+
+    renderGraph()
+    const selector = await screen.findByLabelText('Selected conflict')
+    const panel = screen.getByRole('region', { name: /Function details/i })
+
+    // Default conflict variable keeps the existing side panel message.
+    expect(within(panel).getByText('Showing Ours vs Theirs diff in the main view.')).toBeInTheDocument()
+
+    // Selecting the unconnected unchanged method shows the new message.
+    fireEvent.change(selector, { target: { value: 'm_audit' } })
+    expect(within(panel).getByText('Unchanged, so there is no diff to show.')).toBeInTheDocument()
+    expect(within(panel).queryByText('Showing Ours vs Theirs diff in the main view.')).not.toBeInTheDocument()
   })
 })
