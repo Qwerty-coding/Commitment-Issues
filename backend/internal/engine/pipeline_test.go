@@ -389,6 +389,24 @@ func TestProcessConflictFile_GraphUsesRealWorkingTreeLineNumbers(t *testing.T) {
 	if !sigChanged {
 		t.Errorf("expected merged SignatureChanged node for apply: %+v", merged.Elements.Nodes)
 	}
+	var applyID, afterID string
+	for _, n := range merged.Elements.Nodes {
+		if n.Data.Kind == "Method" && n.Data.SignatureChanged {
+			applyID = n.Data.ID
+		}
+		if n.Data.Kind == "Method" && n.Data.Status == "unchanged" && n.Data.Scope == "Engine" {
+			afterID = n.Data.ID
+		}
+	}
+	hasEdge := false
+	for _, e := range merged.Elements.Edges {
+		if e.Data.Source == afterID && e.Data.Target == applyID && e.Data.Type == "CALLS" {
+			hasEdge = true
+		}
+	}
+	if !hasEdge {
+		t.Errorf("expected CALLS edge from after (%q) to signature-changed apply (%q), got edges: %+v", afterID, applyID, merged.Elements.Edges)
+	}
 }
 
 func TestProcessConflictFile_ClassEndLineAfterConflictRegion(t *testing.T) {

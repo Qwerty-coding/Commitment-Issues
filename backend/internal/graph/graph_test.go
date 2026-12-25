@@ -359,3 +359,79 @@ func TestIncludeClassMembers_IncludesUnchangedAndUnconnectedMethods(t *testing.T
 		t.Errorf("expected internal __init__ -> _load edge preserved, got %d: %+v", len(withMembers.Elements.Edges), withMembers.Elements.Edges)
 	}
 }
+
+func TestBuildCyGraph_CallersStayConnectedAfterSignatureChangedMerge(t *testing.T) {
+	// Two callers (one from ours calling ours' signature, one from theirs
+	// calling theirs' signature) must BOTH remain connected via CALLS edges to
+	// the single merged "Signature changed" node with no duplicate edges.
+	diff := semantic.SmartDiffResult{
+		OurChanges: []semantic.DiffItem{
+			{
+				Type:       "ADDED",
+				Kind:       "Method",
+				Name:       "charge",
+				Line:       10,
+				File:       "pay.py",
+				Identity:   "pay.py|Gateway|Method|charge|(self, amt)",
+				OurContent: "def charge(self, amt): return amt",
+			},
+		},
+		TheirChanges: []semantic.DiffItem{
+			{
+				Type:         "ADDED",
+				Kind:         "Method",
+				Name:         "charge",
+				Line:         10,
+				File:         "pay.py",
+				Identity:     "pay.py|Gateway|Method|charge|(self, amt, key)",
+				TheirContent: "def charge(self, amt, key): return amt",
+			},
+		},
+	}
+	full := semantic.SemanticGraph{
+		Nodes: []semantic.SemanticNode{
+			{ID: "c1", Kind: "Method", Name: "checkout", Line: 1, Identity: "pay.py|Gateway|Method|checkout|(self)"},
+			{ID: "c2", Kind: "Method", Name: "retry", Line: 5, Identity: "pay.py|Gateway|Method|retry|(self)"},
+			{ID: "m_o", Kind: "Method", Name: "charge", Line: 10, Identity: "pay.py|Gateway|Method|charge|(self, amt)"},
+			{ID: "m_t", Kind: "Method", Name: "charge", Line: 10, Identity: "pay.py|Gateway|Method|charge|(self, amt, key)"},
+		},
+		Edges: []semantic.SemanticEdge{
+			{ID: "e_c1_o", Source: "c1", Target: "m_o", Type: "CALLS"},
+			{ID: "e_c1_t", Source: "c1", Target: "m_t", Type: "CALLS"},
+			{ID: "e_c2_t", Source: "c2", Target: "m_t", Type: "CALLS"},
+		},
+	}
+
+	seeds := append([]semantic.DiffItem(nil), SignatureChangedSeeds(diff)...)
+	scope := semantic.ComputeConflictScope(full, seeds)
+	g := BuildCyGraph("", "pay.py", diff, scope)
+
+	var chargeID, checkoutID, retryID string
+	for _, n := range g.Elements.Nodes {
+		if n.Data.Kind == "Method" && n.Data.SignatureChanged {
+			chargeID = n.Data.ID
+		}
+		if n.Data.Identity == "pay.py|Gateway|Method|checkout|(self)" {
+			checkoutID = n.Data.ID
+		}
+		if n.Data.Identity == "pay.py|Gateway|Method|retry|(self)" {
+			retryID = n.Data.ID
+		}
+	}
+	if chargeID == "" || checkoutID == "" || retryID == "" {
+		t.Fatalf("expected charge (%q), checkout (%q), and retry (%q) nodes: %+v", chargeID, checkoutID, retryID, g.Elements.Nodes)
+	}
+	if len(g.Elements.Edges) != 2 {
+		t.Fatalf("expected 2 deduplicated caller->charge edges, got %d: %+v", len(g.Elements.Edges), g.Elements.Edges)
+	}
+	sources := map[string]bool{}
+	for _, e := range g.Elements.Edges {
+		if e.Data.Target != chargeID {
+			t.Errorf("expected edge target %q, got %+v", chargeID, e.Data)
+		}
+		sources[e.Data.Source] = true
+	}
+	if !sources[checkoutID] || !sources[retryID] {
+		t.Errorf("expected both checkout and retry connected to charge; got sources=%v", sources)
+	}
+}
