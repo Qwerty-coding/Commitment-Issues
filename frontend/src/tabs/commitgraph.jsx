@@ -17,6 +17,76 @@ const DEPTH_OPTIONS = [1, 2, 3]
 const CALLABLE_KINDS = new Set(['function', 'method', 'constructor'])
 const CLASS_KINDS = new Set(['class', 'struct', 'interface', 'enum', 'trait', 'module'])
 const CONFLICT_STATUSES = new Set(['collision', 'conflict', 'signature_changed'])
+const ARROW_LEN = 8.5
+const ARROW_HALF_H = 4.5
+const CONNECTOR_OUT_STUB = 8
+const CONNECTOR_IN_STUB = 12
+
+function buildConnectorGeometry(sRect, tRect, canvasRect, scaleX, scaleY, srcRank, tgtRank) {
+  if (srcRank < tgtRank) {
+    const x1 = (sRect.right - canvasRect.left) / scaleX
+    const y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
+    const x2 = (tRect.left - canvasRect.left) / scaleX
+    const y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
+    const gap = x2 - x1
+    const arrowLen = Math.min(ARROW_LEN, Math.max(4, gap * 0.4))
+    const overlap = Math.min(0.75, arrowLen * 0.2)
+    const xBase = x2 - arrowLen
+    const avail = Math.max(0, xBase - x1)
+    const outStub = Math.min(CONNECTOR_OUT_STUB, avail * 0.18)
+    const inStub = Math.min(CONNECTOR_IN_STUB, avail * 0.25)
+    const sx = x1 + outStub
+    const tx = xBase - inStub
+
+    let d
+    if (Math.abs(y2 - y1) < 0.5) {
+      d = `M ${x1} ${y2} L ${xBase + overlap} ${y2}`
+    } else if (tx <= sx) {
+      d = `M ${x1} ${y1} L ${xBase + overlap} ${y2}`
+    } else {
+      const cp = Math.max(12, (tx - sx) * 0.5)
+      d = `M ${x1} ${y1} L ${sx} ${y1} C ${sx + cp} ${y1}, ${tx - cp} ${y2}, ${tx} ${y2} L ${xBase + overlap} ${y2}`
+    }
+    const arrowD = `M ${xBase} ${y2 - ARROW_HALF_H} L ${x2} ${y2} L ${xBase} ${y2 + ARROW_HALF_H} Z`
+    return { d, arrowD }
+  }
+
+  if (srcRank > tgtRank) {
+    const x1 = (sRect.left - canvasRect.left) / scaleX
+    const y1 = (sRect.bottom - canvasRect.top - 10) / scaleY
+    const x2 = (tRect.right - canvasRect.left) / scaleX
+    const y2 = (tRect.bottom - canvasRect.top - 10) / scaleY
+    const xBase = x2 + ARROW_LEN
+    const overlap = 0.75
+    const sx = x1 - 10
+    const tx = xBase + CONNECTOR_IN_STUB
+    const dropY = Math.max(y1, y2) + 44
+
+    let d
+    if (sx > tx) {
+      const midX = (sx + tx) / 2
+      const cx = Math.min(36, Math.max(12, (sx - tx) * 0.25))
+      d = `M ${x1} ${y1} L ${sx} ${y1} C ${sx - cx} ${y1}, ${sx - cx} ${dropY}, ${midX} ${dropY} C ${tx + cx} ${dropY}, ${tx + cx} ${y2}, ${tx} ${y2} L ${xBase - overlap} ${y2}`
+    } else {
+      d = `M ${x1} ${y1} C ${x1 - 28} ${dropY}, ${xBase + 28} ${dropY}, ${tx} ${y2} L ${xBase - overlap} ${y2}`
+    }
+    const arrowD = `M ${xBase} ${y2 - ARROW_HALF_H} L ${x2} ${y2} L ${xBase} ${y2 + ARROW_HALF_H} Z`
+    return { d, arrowD }
+  }
+
+  const x1 = (sRect.right - canvasRect.left) / scaleX
+  const y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
+  const x2 = (tRect.right - canvasRect.left) / scaleX
+  const y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
+  const xBase = x2 + ARROW_LEN
+  const overlap = 0.75
+  const sx = x1 + 10
+  const tx = xBase + CONNECTOR_IN_STUB
+  const loopX = Math.max(sx, tx) + 28
+  const d = `M ${x1} ${y1} L ${sx} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${tx} ${y2} L ${xBase - overlap} ${y2}`
+  const arrowD = `M ${xBase} ${y2 - ARROW_HALF_H} L ${x2} ${y2} L ${xBase} ${y2 + ARROW_HALF_H} Z`
+  return { d, arrowD }
+}
 
 function normalizeNewlines(value) {
   return String(value || '').replace(/\r\n/g, '\n')
@@ -819,34 +889,13 @@ function Commitgraph() {
       const srcRank = neighborhood.rankById?.get(edge.source) ?? 0
       const tgtRank = neighborhood.rankById?.get(edge.target) ?? 0
 
-      let d
-      if (srcRank < tgtRank) {
-        const x1 = (sRect.right - canvasRect.left) / scaleX
-        const y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
-        const x2 = (tRect.left - canvasRect.left) / scaleX
-        const y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
-        const dx = Math.max(24, (x2 - x1) * 0.5)
-        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
-      } else if (srcRank > tgtRank) {
-        const x1 = (sRect.left - canvasRect.left) / scaleX
-        const y1 = (sRect.bottom - canvasRect.top - 10) / scaleY
-        const x2 = (tRect.right - canvasRect.left) / scaleX
-        const y2 = (tRect.bottom - canvasRect.top - 10) / scaleY
-        const bend = Math.max(36, Math.abs(x1 - x2) * 0.25)
-        d = `M ${x1} ${y1} C ${x1 - bend} ${y1 + bend}, ${x2 + bend} ${y2 + bend}, ${x2} ${y2}`
-      } else {
-        const x1 = (sRect.right - canvasRect.left) / scaleX
-        const y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
-        const x2 = (tRect.right - canvasRect.left) / scaleX
-        const y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
-        d = `M ${x1} ${y1} C ${x1 + 32} ${y1}, ${x2 + 32} ${y2}, ${x2} ${y2}`
-      }
-
+      const geom = buildConnectorGeometry(sRect, tRect, canvasRect, scaleX, scaleY, srcRank, tgtRank)
       const touchesInspected =
         edge.source === activeInspectedId || edge.target === activeInspectedId
       paths.push({
         id: edge.id,
-        d,
+        d: geom.d,
+        arrowD: geom.arrowD,
         isCycle: srcRank >= tgtRank,
         highlighted: touchesInspected,
       })
@@ -861,6 +910,7 @@ function Commitgraph() {
           (p, i) =>
             p.id === paths[i].id &&
             p.d === paths[i].d &&
+            p.arrowD === paths[i].arrowD &&
             p.isCycle === paths[i].isCycle &&
             p.highlighted === paths[i].highlighted,
         )
@@ -1092,40 +1142,19 @@ function Commitgraph() {
                     <svg
                       className="cg-connectors"
                       viewBox={`0 0 ${connectors.width} ${connectors.height}`}
-                      preserveAspectRatio="none"
                       aria-hidden="true"
                     >
-                      <defs>
-                        <marker
-                          id="cg-arrow"
-                          viewBox="0 0 10 10"
-                          refX="8"
-                          refY="5"
-                          markerWidth="6"
-                          markerHeight="6"
-                          orient="auto-start-reverse"
-                        >
-                          <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head" />
-                        </marker>
-                        <marker
-                          id="cg-arrow-active"
-                          viewBox="0 0 10 10"
-                          refX="8"
-                          refY="5"
-                          markerWidth="6"
-                          markerHeight="6"
-                          orient="auto-start-reverse"
-                        >
-                          <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head-active" />
-                        </marker>
-                      </defs>
                       {connectors.paths.map((path) => (
-                        <path
-                          key={path.id}
-                          d={path.d}
-                          className={`cg-connector-path${path.isCycle ? ' is-cycle' : ''}${path.highlighted ? ' is-highlighted' : ''}`}
-                          markerEnd={path.highlighted ? 'url(#cg-arrow-active)' : 'url(#cg-arrow)'}
-                        />
+                        <g key={path.id}>
+                          <path
+                            d={path.d}
+                            className={`cg-connector-path${path.isCycle ? ' is-cycle' : ''}${path.highlighted ? ' is-highlighted' : ''}`}
+                          />
+                          <path
+                            d={path.arrowD}
+                            className={`cg-connector-arrow${path.highlighted ? ' is-highlighted' : ''}`}
+                          />
+                        </g>
                       ))}
                     </svg>
                   )}
