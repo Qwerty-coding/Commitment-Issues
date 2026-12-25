@@ -310,7 +310,7 @@ describe('Commitgraph Tab', () => {
     ).toBeInTheDocument()
   })
 
-  it('shows a clear empty state when selected conflict has no connections', async () => {
+  it('shows side-by-side Ours vs Theirs diff when selected conflict has no connections', async () => {
     renderGraph()
 
     await waitFor(() => expect(screen.getByLabelText('Selected conflict')).toBeInTheDocument())
@@ -318,8 +318,10 @@ describe('Commitgraph Tab', () => {
       target: { value: 'file__orders_py__orders_py_Variable_MAX_RETRIES' },
     })
 
-    expect(screen.getByText('No callers or callees found')).toBeInTheDocument()
-    expect(screen.getByText(/MAX_RETRIES/i, { selector: 'strong' })).toBeInTheDocument()
+    expect(screen.queryByText('No callers or callees found')).not.toBeInTheDocument()
+    const diffRegion = screen.getByRole('region', { name: /Ours vs Theirs diff/i })
+    expect(within(diffRegion).getByText('MAX_RETRIES = 3')).toBeInTheDocument()
+    expect(within(diffRegion).getByText('MAX_RETRIES = 5')).toBeInTheDocument()
 
     const panel = screen.getByRole('region', { name: /Function details/i })
     const resolveLink = within(panel).getByRole('link', { name: /Open in Resolve/i })
@@ -349,5 +351,152 @@ describe('Commitgraph Tab', () => {
 
     unmount()
     expect(document.body.classList.contains('graph-active')).toBe(false)
+  })
+
+  it('lists methods for a selected class with status and centers graph on click', async () => {
+    const classGraph = {
+      nodes: [
+        { data: { id: 'file__orders_py', label: 'orders.py', kind: 'file', status: 'file' } },
+        {
+          data: {
+            id: 'cls_engine',
+            label: 'Class: OrderEngine (L10)',
+            kind: 'Class',
+            status: 'collision',
+            parent: 'file__orders_py',
+            line: 10,
+            scope: '',
+            our_code: 'class OrderEngine:\n  pass',
+            their_code: 'class OrderEngine:\n  x = 1',
+          },
+        },
+        {
+          data: {
+            id: 'm_process',
+            label: 'Method: process_order (L42)',
+            kind: 'Method',
+            status: 'collision',
+            parent: 'file__orders_py',
+            line: 42,
+            scope: 'OrderEngine',
+            our_code: 'def process_order(self): return 1',
+            their_code: 'def process_order(self): return 2',
+          },
+        },
+        {
+          data: {
+            id: 'm_discount',
+            label: 'Method: apply_discount (L86)',
+            kind: 'Method',
+            status: 'collision',
+            signature_changed: true,
+            signature: '(self, order) → (self, order, ctx=None)',
+            parent: 'file__orders_py',
+            line: 86,
+            scope: 'OrderEngine',
+            our_code: 'def apply_discount(self, order): return 0',
+            their_code: 'def apply_discount(self, order, ctx=None): return 1',
+          },
+        },
+        {
+          data: {
+            id: 'm_validate',
+            label: 'Method: validate (L120)',
+            kind: 'Method',
+            status: 'unchanged',
+            parent: 'file__orders_py',
+            line: 120,
+            scope: 'OrderEngine',
+          },
+        },
+      ],
+      edges: [
+        { data: { id: 'e1', source: 'm_process', target: 'm_discount', type: 'CALLS' } },
+        { data: { id: 'e2', source: 'm_process', target: 'm_validate', type: 'CALLS' } },
+      ],
+    }
+
+    globalThis.fetch = vi.fn((url) => {
+      if (String(url).includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: classGraph }) })
+    })
+
+    renderGraph()
+    await waitFor(() => expect(screen.getByLabelText('Selected conflict')).toBeInTheDocument())
+
+    // Dropdown lists connected conflicts first with connection counts.
+    const selector = screen.getByLabelText('Selected conflict')
+    const conflictOptions = Array.from(selector.querySelectorAll('optgroup[label="Conflicts"] option'))
+    expect(conflictOptions[0].textContent).toContain('process_order')
+    expect(conflictOptions[0].textContent).toContain('(2 connections)')
+    expect(conflictOptions[1].textContent).toContain('apply_discount')
+    expect(conflictOptions[1].textContent).toContain('Signature changed')
+    expect(conflictOptions[1].textContent).toContain('(1 connection)')
+    expect(conflictOptions[2].textContent).toContain('OrderEngine')
+    expect(conflictOptions[2].textContent).toContain('(0 connections)')
+
+    // Select the class -> shows class methods list + side-by-side diff (no empty box).
+    fireEvent.change(selector, { target: { value: 'cls_engine' } })
+    const methodsRegion = screen.getByRole('region', { name: /Methods in OrderEngine/i })
+    expect(within(methodsRegion).getByText('process_order')).toBeInTheDocument()
+    expect(within(methodsRegion).getByText('apply_discount')).toBeInTheDocument()
+    expect(within(methodsRegion).getByText('Signature changed')).toBeInTheDocument()
+    expect(within(methodsRegion).getByText('L86')).toBeInTheDocument()
+    expect(within(methodsRegion).getByText('validate')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: /Ours vs Theirs diff/i })).toBeInTheDocument()
+
+    // Clicking a method centers the graph on it.
+    fireEvent.click(within(methodsRegion).getByRole('button', { name: /process_order/i }))
+    const centerCol = screen.getByLabelText('Selected function')
+    expect(within(centerCol).getByText('process_order')).toBeInTheDocument()
+    expect(within(centerCol).getByText('L42')).toBeInTheDocument()
+    const calleesCol = screen.getByLabelText('Callees')
+    expect(within(calleesCol).getByText('apply_discount')).toBeInTheDocument()
+    expect(within(calleesCol).getByText('Signature changed')).toBeInTheDocument()
+  })
+
+  it('replaces empty box with side-by-side Ours vs Theirs diff for a connected variable too', async () => {
+    const varGraph = {
+      nodes: [
+        { data: { id: 'file__a_js', label: 'a.js', kind: 'file', status: 'file' } },
+        {
+          data: {
+            id: 'var_cfg',
+            label: 'Variable: API_URL (L4)',
+            kind: 'Variable',
+            status: 'collision',
+            parent: 'file__a_js',
+            line: 4,
+            our_code: 'const API_URL = "https://a.example"',
+            their_code: 'const API_URL = "https://b.example"',
+          },
+        },
+        {
+          data: {
+            id: 'fn_use',
+            label: 'Function: fetchData (L10)',
+            kind: 'Function',
+            status: 'unchanged',
+            parent: 'file__a_js',
+            line: 10,
+          },
+        },
+      ],
+      edges: [{ data: { id: 'e1', source: 'fn_use', target: 'var_cfg', type: 'CALLS' } }],
+    }
+    globalThis.fetch = vi.fn((url) => {
+      if (String(url).includes('/api/analysis')) {
+        return Promise.resolve({ ok: true, json: async () => ({ success: true, data: [] }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ success: true, data: varGraph }) })
+    })
+
+    renderGraph()
+    await waitFor(() => expect(screen.getByRole('region', { name: /Ours vs Theirs diff/i })).toBeInTheDocument())
+    const diffRegion = screen.getByRole('region', { name: /Ours vs Theirs diff/i })
+    expect(within(diffRegion).getByText('const API_URL = "https://a.example"')).toBeInTheDocument()
+    expect(within(diffRegion).getByText('const API_URL = "https://b.example"')).toBeInTheDocument()
   })
 })

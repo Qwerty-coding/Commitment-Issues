@@ -404,11 +404,25 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 	// and ScopeRegion AI resolution use the exact same region list (even when
 	// run is nil).
 	absFilePath := filepath.Join(repoRoot, targetFile)
-	var wtRegions []git.ConflictRegion
-	if conflictData.Source == git.SourceInline {
+	var (
+		wtRegions []git.ConflictRegion
+		lineMaps  git.SideLineMaps
+		hasWTMaps bool
+	)
+	if data, readErr := os.ReadFile(absFilePath); readErr == nil {
+		rawText := string(data)
+		parsedWT := git.ParseConflictRegions(rawText)
+		if conflictData.Source == git.SourceInline {
+			wtRegions = conflictData.Regions
+		} else {
+			wtRegions = parsedWT.Regions
+		}
+		if len(parsedWT.Regions) > 0 && (conflictData.Source == git.SourceInline || lineCount(parsedWT.OursText) == lineCount(conflictData.OurVersion)) {
+			lineMaps = git.MapSideLinesToWorkingTree(rawText)
+			hasWTMaps = true
+		}
+	} else if conflictData.Source == git.SourceInline {
 		wtRegions = conflictData.Regions
-	} else if data, readErr := os.ReadFile(absFilePath); readErr == nil {
-		wtRegions = git.ParseConflictRegions(string(data)).Regions
 	}
 
 	// Register run-scoped state only once every deterministic input is computed.
@@ -416,7 +430,18 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 	// repositories never overwrite one another.
 	if run != nil {
 		run.RegisterPromptContext(repoRoot, conflictData.FileName, promptCtx)
-		run.RegisterGraph(repoRoot, conflictData.FileName, graph.BuildCyGraph(repoRoot, conflictData.FileName, smartDiff, conflictScope))
+		graphDiff := smartDiff
+		graphScope := conflictScope
+		if sigSeeds := graph.SignatureChangedSeeds(smartDiff); len(sigSeeds) > 0 {
+			combined := make([]semantic.DiffItem, 0, len(smartDiff.Collisions)+len(sigSeeds))
+			combined = append(combined, smartDiff.Collisions...)
+			combined = append(combined, sigSeeds...)
+			graphScope = semantic.ComputeConflictScope(mergedSemanticGraph, combined)
+		}
+		if hasWTMaps {
+			graphDiff, graphScope = remapGraphLines(graphDiff, graphScope, lineMaps)
+		}
+		run.RegisterGraph(repoRoot, conflictData.FileName, graph.BuildCyGraph(repoRoot, conflictData.FileName, graphDiff, graphScope))
 
 		// ── Phase 2: compute working-tree hashes and capture conflict regions ──
 		var (
@@ -703,5 +728,55 @@ func readmeExcerpt(run *runstate.Run, repoRoot string) string {
 	}
 	excerpt, _ := run.Readme(repoRoot)
 	return excerpt
+}
+
+func lineCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+}
+
+// remapGraphLines returns copies of smartDiff and conflictScope whose Line
+// numbers reflect the real working-tree file on disk instead of the
+// marker-stripped ours/theirs/base views.
+func remapGraphLines(diff semantic.SmartDiffResult, scope semantic.SemanticGraph, maps git.SideLineMaps) (semantic.SmartDiffResult, semantic.SemanticGraph) {
+	remapSlice := func(items []semantic.DiffItem, isOurs bool, isCollision bool) []semantic.DiffItem {
+		if len(items) == 0 {
+			return items
+		}
+		out := make([]semantic.DiffItem, len(items))
+		for i, it := range items {
+			switch {
+			case isCollision:
+				it.Line = git.MapLine(maps.Ours, it.Line)
+			case it.Type == "DELETED":
+				it.Line = git.MapLine(maps.Base, it.Line)
+			case isOurs:
+				it.Line = git.MapLine(maps.Ours, it.Line)
+			default:
+				it.Line = git.MapLine(maps.Theirs, it.Line)
+			}
+			out[i] = it
+		}
+		return out
+	}
+
+	mappedDiff := semantic.SmartDiffResult{
+		Collisions:   remapSlice(diff.Collisions, true, true),
+		OurChanges:   remapSlice(diff.OurChanges, true, false),
+		TheirChanges: remapSlice(diff.TheirChanges, false, false),
+	}
+
+	mappedScope := semantic.SemanticGraph{
+		Nodes: make([]semantic.SemanticNode, len(scope.Nodes)),
+		Edges: append([]semantic.SemanticEdge(nil), scope.Edges...),
+	}
+	for i, n := range scope.Nodes {
+		n.Line = git.MapLine(maps.Ours, n.Line)
+		mappedScope.Nodes[i] = n
+	}
+
+	return mappedDiff, mappedScope
 }
 

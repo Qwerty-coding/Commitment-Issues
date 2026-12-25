@@ -191,4 +191,98 @@ func TestBuildCyGraph_DeclReconciledCollisionNotDuplicatedAsUnchanged(t *testing
 	if len(g.Elements.Edges) != 1 {
 		t.Fatalf("expected 1 CALLS edge from reconciled collision to helper, got %d: %+v", len(g.Elements.Edges), g.Elements.Edges)
 	}
+	var found bool
+	for _, n := range g.Elements.Nodes {
+		if n.Data.Kind == "Method" && n.Data.SignatureChanged {
+			if n.Data.Scope != "Engine" {
+				t.Errorf("Scope = %q, want Engine", n.Data.Scope)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected decl-reconciled node to have SignatureChanged=true: %+v", g.Elements.Nodes)
+	}
+}
+
+func TestBuildCyGraph_MergesTwoWaySignatureChangedMethodAndPopulatesScope(t *testing.T) {
+	diff := semantic.SmartDiffResult{
+		Collisions: []semantic.DiffItem{
+			{
+				Type:     "COLLISION",
+				Kind:     "Method",
+				Name:     "process",
+				Line:     40,
+				File:     "orders.py",
+				Identity: "orders.py|Engine|Method|process|(self)",
+			},
+		},
+		OurChanges: []semantic.DiffItem{
+			{
+				Type:       "ADDED",
+				Kind:       "Method",
+				Name:       "apply_discount",
+				Line:       15,
+				File:       "orders.py",
+				Identity:   "orders.py|Engine|Method|apply_discount|(self, order)",
+				OurContent: "def apply_discount(self, order): return 1",
+			},
+		},
+		TheirChanges: []semantic.DiffItem{
+			{
+				Type:         "ADDED",
+				Kind:         "Method",
+				Name:         "apply_discount",
+				Line:         15,
+				File:         "orders.py",
+				Identity:     "orders.py|Engine|Method|apply_discount|(self, order, ctx=None)",
+				TheirContent: "def apply_discount(self, order, ctx=None): return 2",
+			},
+		},
+	}
+	sg := semantic.SemanticGraph{
+		Nodes: []semantic.SemanticNode{
+			{ID: "m_proc", Kind: "Method", Name: "process", Line: 40, Identity: "orders.py|Engine|Method|process|(self)"},
+			{ID: "m_disc_o", Kind: "Method", Name: "apply_discount", Line: 15, Identity: "orders.py|Engine|Method|apply_discount|(self, order)"},
+			{ID: "m_disc_t", Kind: "Method", Name: "apply_discount", Line: 15, Identity: "orders.py|Engine|Method|apply_discount|(self, order, ctx=None)"},
+		},
+		Edges: []semantic.SemanticEdge{
+			{ID: "e_o", Source: "m_proc", Target: "m_disc_o", Type: "CALLS"},
+			{ID: "e_t", Source: "m_proc", Target: "m_disc_t", Type: "CALLS"},
+		},
+	}
+
+	g := BuildCyGraph("", "orders.py", diff, sg)
+
+	// file root + process + ONE merged apply_discount = 3 nodes.
+	if len(g.Elements.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes (merged signature-changed method), got %d: %+v", len(g.Elements.Nodes), g.Elements.Nodes)
+	}
+	// Duplicate parallel edges to the merged node collapse to 1.
+	if len(g.Elements.Edges) != 1 {
+		t.Fatalf("expected 1 deduplicated CALLS edge, got %d: %+v", len(g.Elements.Edges), g.Elements.Edges)
+	}
+
+	var merged *CyNodeData
+	for i := range g.Elements.Nodes {
+		n := &g.Elements.Nodes[i].Data
+		if n.Kind == "Method" && n.SignatureChanged {
+			merged = n
+		}
+	}
+	if merged == nil {
+		t.Fatalf("expected merged SignatureChanged node, got %+v", g.Elements.Nodes)
+	}
+	if merged.Scope != "Engine" {
+		t.Errorf("Scope = %q, want Engine", merged.Scope)
+	}
+	if merged.Status != "collision" {
+		t.Errorf("Status = %q, want collision", merged.Status)
+	}
+	if merged.Signature != "(self, order) → (self, order, ctx=None)" {
+		t.Errorf("Signature = %q", merged.Signature)
+	}
+	if merged.OurCode == "" || merged.TheirCode == "" {
+		t.Errorf("expected both OurCode and TheirCode preserved on merged node: %+v", merged)
+	}
 }

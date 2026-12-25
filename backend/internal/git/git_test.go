@@ -507,3 +507,62 @@ func TestFindGitRepositoryRoots_Cancelled(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestMapSideLinesToWorkingTree_TwoWayAndDiff3(t *testing.T) {
+	twoWay := "" +
+		"line1\n" + // wt 1
+		"<<<<<<< HEAD\n" + // wt 2 (marker)
+		"ours_a\n" + // wt 3
+		"ours_b\n" + // wt 4
+		"=======\n" + // wt 5 (marker)
+		"theirs_a\n" + // wt 6
+		">>>>>>> feat\n" + // wt 7 (marker)
+		"after\n" // wt 8
+
+	maps := MapSideLinesToWorkingTree(twoWay)
+	if got := MapLine(maps.Ours, 1); got != 1 {
+		t.Errorf("Ours[1] = %d, want 1", got)
+	}
+	if got := MapLine(maps.Ours, 2); got != 3 {
+		t.Errorf("Ours[2] = %d, want 3", got)
+	}
+	if got := MapLine(maps.Ours, 3); got != 4 {
+		t.Errorf("Ours[3] = %d, want 4", got)
+	}
+	if got := MapLine(maps.Ours, 4); got != 8 {
+		t.Errorf("Ours[4] = %d, want 8", got)
+	}
+	if got := MapLine(maps.Theirs, 2); got != 6 {
+		t.Errorf("Theirs[2] = %d, want 6", got)
+	}
+	if got := MapLine(maps.Theirs, 3); got != 8 {
+		t.Errorf("Theirs[3] = %d, want 8", got)
+	}
+	if got := MapLine(maps.Base, 2); got != 8 {
+		t.Errorf("Base[2] = %d, want 8", got)
+	}
+
+	diff3 := "" +
+		"top\r\n" + // wt 1
+		"<<<<<<< HEAD\r\n" + // wt 2
+		"o1\r\n" + // wt 3
+		"||||||| base\r\n" + // wt 4
+		"b1\r\n" + // wt 5
+		"=======\r\n" + // wt 6
+		"t1\r\n" + // wt 7
+		">>>>>>> feat\r\n" + // wt 8
+		"end\r\n" // wt 9
+	d3Maps := MapSideLinesToWorkingTree(diff3)
+	if got := MapLine(d3Maps.Ours, 2); got != 3 {
+		t.Errorf("diff3 Ours[2] = %d, want 3", got)
+	}
+	if got := MapLine(d3Maps.Base, 2); got != 5 {
+		t.Errorf("diff3 Base[2] = %d, want 5", got)
+	}
+	if got := MapLine(d3Maps.Theirs, 2); got != 7 {
+		t.Errorf("diff3 Theirs[2] = %d, want 7", got)
+	}
+	if got := MapLine(d3Maps.Theirs, 3); got != 9 {
+		t.Errorf("diff3 Theirs[3] = %d, want 9", got)
+	}
+}

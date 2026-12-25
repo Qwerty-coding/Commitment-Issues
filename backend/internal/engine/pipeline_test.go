@@ -336,3 +336,57 @@ func TestProcessConflictFile_MissingStageMapsToGitStageCode(t *testing.T) {
 		t.Errorf("error code = %q, want %q", fileErr.ErrCode, CodeGitStage)
 	}
 }
+
+func TestProcessConflictFile_GraphUsesRealWorkingTreeLineNumbers(t *testing.T) {
+	dir := t.TempDir()
+	content := "" +
+		"class Engine:\n" + // 1
+		"<<<<<<< HEAD\n" + // 2
+		"    def apply(self, x):\n" + // 3
+		"        return x + 1\n" + // 4
+		"=======\n" + // 5
+		"    def apply(self, x, y=0):\n" + // 6
+		"        return x + y\n" + // 7
+		">>>>>>> feature\n" + // 8
+		"\n" + // 9
+		"    def after(self):\n" + // 10 (marker-stripped ours line = 5!)
+		"        return self.apply(1)\n" // 11
+
+	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := runstate.NewRun()
+	outcome := ProcessConflictFile(context.Background(), run, dir, "app.py", validConfig(), false)
+	if outcome.Err != nil {
+		t.Fatalf("unexpected error: %v", outcome.Err)
+	}
+
+	merged := run.MergedGraph()
+	var applyLine, classLine, afterLine int
+	var sigChanged bool
+	for _, n := range merged.Elements.Nodes {
+		if n.Data.Kind == "Class" {
+			classLine = n.Data.Line
+		}
+		if n.Data.Kind == "Method" && n.Data.Scope == "Engine" && n.Data.SignatureChanged {
+			applyLine = n.Data.Line
+			sigChanged = true
+		}
+		if n.Data.Kind == "Method" && n.Data.Status == "unchanged" && n.Data.Scope == "Engine" {
+			afterLine = n.Data.Line
+		}
+	}
+	if classLine != 1 {
+		t.Errorf("class line = %d, want 1", classLine)
+	}
+	if applyLine != 3 {
+		t.Errorf("apply real on-disk line = %d, want 3 (not marker-stripped 2)", applyLine)
+	}
+	if afterLine != 10 {
+		t.Errorf("after real on-disk line = %d, want 10 (not marker-stripped 5)", afterLine)
+	}
+	if !sigChanged {
+		t.Errorf("expected merged SignatureChanged node for apply: %+v", merged.Elements.Nodes)
+	}
+}

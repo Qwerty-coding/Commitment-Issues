@@ -624,6 +624,93 @@ func ParseConflictRegions(content string) ConflictParseResult {
 	return result
 }
 
+// SideLineMaps maps 1-based line numbers in the marker-stripped side views
+// (ours, theirs, base) back to 1-based line numbers in the real working-tree
+// file containing conflict markers.
+type SideLineMaps struct {
+	Ours   []int
+	Theirs []int
+	Base   []int
+}
+
+// MapLine converts a 1-based line number from a marker-stripped side view to
+// its real 1-based line number in the working-tree file, returning line
+// unchanged if the mapping is unavailable or out of range.
+func MapLine(sideMap []int, line int) int {
+	if line >= 1 && line <= len(sideMap) {
+		return sideMap[line-1]
+	}
+	return line
+}
+
+// MapSideLinesToWorkingTree walks content using the same marker state machine
+// as ParseConflictRegions and records the real 1-based working-tree line number
+// for every line emitted into OursText, TheirText, and BaseText.
+func MapSideLinesToWorkingTree(content string) SideLineMaps {
+	var maps SideLineMaps
+	lines := strings.Split(content, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+
+	state := 0 // 0 normal, 1 ours, 2 base (diff3), 3 theirs
+	appendToSection := func(wtLine int) {
+		switch state {
+		case 1:
+			maps.Ours = append(maps.Ours, wtLine)
+		case 2:
+			maps.Base = append(maps.Base, wtLine)
+		case 3:
+			maps.Theirs = append(maps.Theirs, wtLine)
+		}
+	}
+	appendToAll := func(wtLine int) {
+		maps.Ours = append(maps.Ours, wtLine)
+		maps.Theirs = append(maps.Theirs, wtLine)
+		maps.Base = append(maps.Base, wtLine)
+	}
+
+	for i, line := range lines {
+		wtLine := i + 1
+		trimmed := strings.TrimSpace(line)
+
+		switch {
+		case strings.HasPrefix(trimmed, "<<<<<<<"):
+			if state != 0 {
+				appendToSection(wtLine)
+				continue
+			}
+			state = 1
+		case strings.HasPrefix(trimmed, "|||||||"):
+			if state == 0 {
+				appendToAll(wtLine)
+				continue
+			}
+			state = 2
+		case strings.HasPrefix(trimmed, "======="):
+			if state == 0 || state == 3 {
+				appendToAll(wtLine)
+				continue
+			}
+			state = 3
+		case strings.HasPrefix(trimmed, ">>>>>>>"):
+			if state == 0 {
+				appendToAll(wtLine)
+				continue
+			}
+			state = 0
+		default:
+			if state == 0 {
+				appendToAll(wtLine)
+			} else {
+				appendToSection(wtLine)
+			}
+		}
+	}
+
+	return maps
+}
+
 // ParseInlineConflict parses a file's inline conflict markers into full-file
 // ours/theirs/base views. It is retained for compatibility and is derived from
 // the structured region representation.

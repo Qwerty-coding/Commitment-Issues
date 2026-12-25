@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { API_BASE, fetchJson, isAbort } from '../lib/api'
+import { computeChangedLines } from './resolveHelpers'
 import {
   AlertCircle,
   ArrowLeft,
@@ -14,7 +15,8 @@ import './commitgraph.css'
 
 const DEPTH_OPTIONS = [1, 2, 3]
 const CALLABLE_KINDS = new Set(['function', 'method', 'constructor'])
-const CONFLICT_STATUSES = new Set(['collision', 'conflict'])
+const CLASS_KINDS = new Set(['class', 'struct', 'interface', 'enum', 'trait', 'module'])
+const CONFLICT_STATUSES = new Set(['collision', 'conflict', 'signature_changed'])
 
 function normalizeNewlines(value) {
   return String(value || '').replace(/\r\n/g, '\n')
@@ -37,8 +39,9 @@ function parseNodeLabel(rawLabel, fallbackId) {
   return { parsedKind: '', displayName: label, parsedLine: 0 }
 }
 
-function normalizeStatusKey(status) {
+function normalizeStatusKey(status, signatureChanged = false) {
   const s = String(status || '').trim().toLowerCase()
+  if (signatureChanged || s === 'signature_changed') return 'signature_changed'
   if (s === 'collision' || s === 'conflict') return 'conflict'
   if (s === 'added') return 'added'
   if (s === 'updated') return 'updated'
@@ -49,6 +52,8 @@ function normalizeStatusKey(status) {
 
 function formatStatusLabel(statusKey) {
   switch (statusKey) {
+    case 'signature_changed':
+      return 'Signature changed'
     case 'conflict':
       return 'Conflict'
     case 'added':
@@ -70,6 +75,10 @@ function isFileNode(rawNode) {
   return kind === 'file' || status === 'file'
 }
 
+function formatConnectionCount(count) {
+  return `${count} ${count === 1 ? 'connection' : 'connections'}`
+}
+
 function buildGraphModel(rawGraph) {
   const rawNodes = Array.isArray(rawGraph?.nodes) ? rawGraph.nodes : []
   const rawEdges = Array.isArray(rawGraph?.edges) ? rawGraph.edges : []
@@ -86,8 +95,11 @@ function buildGraphModel(rawGraph) {
   rawNodes.forEach((n) => {
     if (!n?.data?.id || isFileNode(n)) return
     const { parsedKind, displayName, parsedLine } = parseNodeLabel(n.data.label, n.data.id)
-    const statusKey = normalizeStatusKey(n.data.status)
+    const rawStatusLower = String(n.data.status || '').toLowerCase()
+    const signatureChanged = Boolean(n.data.signature_changed) || rawStatusLower === 'signature_changed'
+    const statusKey = normalizeStatusKey(n.data.status, signatureChanged)
     const kind = n.data.kind || parsedKind || 'Symbol'
+    const kindLower = kind.toLowerCase()
     const line = n.data.line || parsedLine || 0
     const file = n.data.file || fileLabelById.get(n.data.parent) || ''
     const node = {
@@ -97,13 +109,18 @@ function buildGraphModel(rawGraph) {
       rawLabel: n.data.label || n.data.id,
       displayName,
       kind,
-      kindLower: kind.toLowerCase(),
+      kindLower,
       line,
+      scope: n.data.scope || '',
+      signature: n.data.signature || '',
+      identity: n.data.identity || '',
+      signatureChanged,
       rawStatus: n.data.status || '',
       statusKey,
       statusLabel: formatStatusLabel(statusKey),
-      isConflict: CONFLICT_STATUSES.has(String(n.data.status || '').toLowerCase()),
-      isCallable: CALLABLE_KINDS.has(kind.toLowerCase()),
+      isConflict: signatureChanged || CONFLICT_STATUSES.has(rawStatusLower),
+      isCallable: CALLABLE_KINDS.has(kindLower),
+      isClass: CLASS_KINDS.has(kindLower),
       baseCode: n.data.base_code || '',
       ourCode: n.data.our_code || '',
       theirCode: n.data.their_code || '',
@@ -142,7 +159,35 @@ function buildGraphModel(rawGraph) {
     incoming.get(tgt).push(src)
   })
 
-  return { nodes, nodeById, edges, incoming, outgoing, selfLoops }
+  const connectionCount = (id) =>
+    (incoming.get(id)?.length || 0) +
+    (outgoing.get(id)?.length || 0) +
+    (selfLoops.has(id) ? 1 : 0)
+
+  return { nodes, nodeById, edges, incoming, outgoing, selfLoops, connectionCount }
+}
+
+function getClassMethods(classNode, model) {
+  if (!classNode?.isClass) return []
+  const classFullScope = classNode.scope
+    ? `${classNode.scope}.${classNode.displayName}`
+    : classNode.displayName
+  return model.nodes
+    .filter(
+      (n) =>
+        n.isCallable &&
+        n.id !== classNode.id &&
+        n.scope === classFullScope &&
+        (!classNode.file || !n.file || n.file === classNode.file),
+    )
+    .sort((a, b) => {
+      if (a.line !== b.line) {
+        if (a.line === 0) return 1
+        if (b.line === 0) return -1
+        return a.line - b.line
+      }
+      return a.displayName.localeCompare(b.displayName)
+    })
 }
 
 function findMatchingAnalysis(analysisList, file) {
@@ -166,8 +211,8 @@ function buildElementIdentity(el) {
 
 function enrichNodeFromAnalysis(node, analysisList) {
   const empty = {
-    scope: '',
-    signature: '',
+    scope: node?.scope || '',
+    signature: node?.signature || '',
     endLine: 0,
     astContent: '',
     matchedCollision: null,
@@ -208,6 +253,7 @@ function enrichNodeFromAnalysis(node, analysisList) {
 
   const matchById = (identity) => {
     if (!identity) return false
+    if (node.identity && node.identity === identity) return true
     const sanitized = sanitizeGraphId(identity)
     return node.id.endsWith(`__${sanitized}`) || node.id === identity
   }
@@ -218,13 +264,15 @@ function enrichNodeFromAnalysis(node, analysisList) {
       (el) =>
         el.name === node.displayName &&
         String(el.kind || '').toLowerCase() === node.kindLower &&
+        (!node.scope || el.scope === node.scope) &&
         node.line > 0 &&
         el.line === node.line,
     ) ||
     astElements.find(
       (el) =>
         el.name === node.displayName &&
-        String(el.kind || '').toLowerCase() === node.kindLower,
+        String(el.kind || '').toLowerCase() === node.kindLower &&
+        (!node.scope || el.scope === node.scope),
     ) ||
     null
 
@@ -249,7 +297,11 @@ function enrichNodeFromAnalysis(node, analysisList) {
 
   const regions = Array.isArray(analysis?.conflictRegions) ? analysis.conflictRegions : []
   const nodeStart = node.line || astMatch?.line || 0
-  const nodeEnd = astMatch?.endLine && astMatch.endLine >= nodeStart ? astMatch.endLine : nodeStart
+  let nodeEnd = nodeStart
+  if (astMatch?.endLine && astMatch.line && astMatch.endLine >= astMatch.line) {
+    const span = astMatch.endLine - astMatch.line
+    nodeEnd = nodeStart + span
+  }
 
   const normOurs = normalizeNewlines(node.ourCode || astMatch?.content).trim()
   const normTheirs = normalizeNewlines(node.theirCode).trim()
@@ -315,9 +367,9 @@ function enrichNodeFromAnalysis(node, analysisList) {
   }
 
   return {
-    scope: astMatch?.scope || '',
-    signature: astMatch?.signature || '',
-    endLine: astMatch?.endLine || 0,
+    scope: node.scope || astMatch?.scope || '',
+    signature: node.signature || astMatch?.signature || '',
+    endLine: nodeEnd > nodeStart ? nodeEnd : 0,
     astContent: astMatch?.content || '',
     matchedCollision,
     matchedRegion,
@@ -369,21 +421,18 @@ function pickInitialNodeId(model, queryParams) {
     const fileConflicts = model.nodes.filter(
       (n) => n.isConflict && (n.file === requestedFile || n.file.endsWith(`/${requestedFile}`)),
     )
-    const connected = fileConflicts.find(
-      (n) => (model.incoming.get(n.id)?.length || 0) + (model.outgoing.get(n.id)?.length || 0) > 0,
-    )
+    const connected = fileConflicts.find((n) => model.connectionCount(n.id) > 0)
     if (connected) return connected.id
     if (fileConflicts.length > 0) return fileConflicts[0].id
   }
 
   const conflicts = model.nodes.filter((n) => n.isConflict)
-  const degree = (id) =>
-    (model.incoming.get(id)?.length || 0) + (model.outgoing.get(id)?.length || 0)
-
-  const connectedCallableConflict = conflicts.find((n) => n.isCallable && degree(n.id) > 0)
+  const connectedCallableConflict = conflicts.find(
+    (n) => n.isCallable && model.connectionCount(n.id) > 0,
+  )
   if (connectedCallableConflict) return connectedCallableConflict.id
 
-  const connectedConflict = conflicts.find((n) => degree(n.id) > 0)
+  const connectedConflict = conflicts.find((n) => model.connectionCount(n.id) > 0)
   if (connectedConflict) return connectedConflict.id
 
   const callableConflict = conflicts.find((n) => n.isCallable)
@@ -391,7 +440,7 @@ function pickInitialNodeId(model, queryParams) {
 
   if (conflicts.length > 0) return conflicts[0].id
 
-  const connectedAny = model.nodes.find((n) => degree(n.id) > 0)
+  const connectedAny = model.nodes.find((n) => model.connectionCount(n.id) > 0)
   if (connectedAny) return connectedAny.id
 
   return model.nodes[0]?.id || ''
@@ -413,6 +462,124 @@ function StatusBadge({ statusKey, label, size = 'sm' }) {
     <span className={`cg-status-badge cg-status-${statusKey} cg-status-${size}`}>
       {label}
     </span>
+  )
+}
+
+function SideBySideDiff({ node, fallbackContent }) {
+  const ours = node?.ourCode || ''
+  const theirs = node?.theirCode || ''
+  const base = node?.baseCode || ''
+
+  const hasOursOrTheirs = Boolean(ours || theirs)
+  const { oursChanged, theirsChanged } = useMemo(
+    () => (hasOursOrTheirs ? computeChangedLines(ours, theirs, base) : { oursChanged: new Set(), theirsChanged: new Set() }),
+    [hasOursOrTheirs, ours, theirs, base],
+  )
+
+  if (!hasOursOrTheirs) {
+    const fallback = base || fallbackContent || ''
+    if (!fallback) {
+      return (
+        <div className="cg-diff-empty">
+          No Ours vs Theirs code diff is available for <strong>{node.displayName}</strong>.
+        </div>
+      )
+    }
+    return (
+      <div className="cg-diff-single">
+        <div className="cg-diff-pane-header">
+          <span>{base ? 'Base' : 'Current code'}</span>
+        </div>
+        <pre className="cg-diff-pre">{fallback}</pre>
+      </div>
+    )
+  }
+
+  const oursLines = ours ? String(ours).split('\n') : []
+  const theirsLines = theirs ? String(theirs).split('\n') : []
+
+  const renderLines = (lines, changedSet, emptyText) => {
+    if (lines.length === 0) {
+      return <div className="cg-diff-pane-empty">{emptyText}</div>
+    }
+    return (
+      <div className="cg-diff-lines" role="presentation">
+        {lines.map((line, idx) => (
+          <div
+            key={idx}
+            className={`cg-diff-line${changedSet.has(idx) ? ' is-changed' : ''}`}
+          >
+            <span className="cg-diff-gutter">{idx + 1}</span>
+            <span className="cg-diff-text">{line || ' '}</span>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <div className="cg-diff-grid" role="region" aria-label="Ours vs Theirs diff">
+      <div className="cg-diff-pane">
+        <div className="cg-diff-pane-header">
+          <span>Ours</span>
+        </div>
+        {renderLines(oursLines, oursChanged, 'Not present on ours')}
+      </div>
+      <div className="cg-diff-pane">
+        <div className="cg-diff-pane-header">
+          <span>Theirs</span>
+        </div>
+        {renderLines(theirsLines, theirsChanged, 'Not present on theirs')}
+      </div>
+    </div>
+  )
+}
+
+function ClassMethodsList({ classNode, methods, model, onSelectMethod, compact = false }) {
+  if (!classNode?.isClass) return null
+  return (
+    <div
+      className={`cg-class-methods${compact ? ' is-compact' : ''}`}
+      role="region"
+      aria-label={`Methods in ${classNode.displayName}`}
+    >
+      <div className="cg-class-methods-header">
+        <span>Methods in {classNode.displayName} ({methods.length})</span>
+      </div>
+      {methods.length === 0 ? (
+        <div className="cg-class-methods-empty">
+          No methods for this class are in the current graph.
+        </div>
+      ) : (
+        <ul className="cg-class-methods-list">
+          {methods.map((method) => {
+            const count = model.connectionCount(method.id)
+            return (
+              <li key={method.id}>
+                <button
+                  type="button"
+                  className={`cg-method-row${method.isConflict ? ' is-conflict' : ''}`}
+                  onClick={() => onSelectMethod(method.id)}
+                >
+                  <span className="cg-method-main">
+                    <span className="cg-method-name cg-mono">{method.displayName}</span>
+                    {method.line > 0 && (
+                      <span className="cg-method-line cg-mono">L{method.line}</span>
+                    )}
+                  </span>
+                  <span className="cg-method-meta">
+                    {!compact && (
+                      <span className="cg-method-count">{formatConnectionCount(count)}</span>
+                    )}
+                    <StatusBadge statusKey={method.statusKey} label={method.statusLabel} />
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
   )
 }
 
@@ -495,9 +662,15 @@ function Commitgraph() {
 
   const selectorGroups = useMemo(() => {
     const sortNodes = (a, b) => {
+      const aCount = model.connectionCount(a.id)
+      const bCount = model.connectionCount(b.id)
+      const aConnected = aCount > 0 ? 1 : 0
+      const bConnected = bCount > 0 ? 1 : 0
+      if (aConnected !== bConnected) return bConnected - aConnected
+      if (aCount !== bCount) return bCount - aCount
+      if (a.isCallable !== b.isCallable) return a.isCallable ? -1 : 1
       const fileCmp = a.file.localeCompare(b.file)
       if (fileCmp !== 0) return fileCmp
-      if (a.isCallable !== b.isCallable) return a.isCallable ? -1 : 1
       return a.displayName.localeCompare(b.displayName)
     }
     const conflicts = model.nodes.filter((n) => n.isConflict).sort(sortNodes)
@@ -563,12 +736,16 @@ function Commitgraph() {
     }
   }, [model, activeRootId, depth])
 
-  const hasAnyConnectedNode = useMemo(
-    () => model.edges.length > 0 || model.selfLoops.size > 0,
-    [model],
+  const centerClassMethods = useMemo(
+    () => getClassMethods(neighborhood.center, model),
+    [neighborhood.center, model],
   )
 
   const inspectedNode = model.nodeById.get(activeInspectedId) || neighborhood.center
+  const inspectedClassMethods = useMemo(
+    () => getClassMethods(inspectedNode, model),
+    [inspectedNode, model],
+  )
   const inspectedEnrichment = useMemo(
     () => enrichNodeFromAnalysis(inspectedNode, analysisList),
     [inspectedNode, analysisList],
@@ -590,8 +767,13 @@ function Commitgraph() {
   const inspectedDirectCallers = inspectedNode ? model.incoming.get(inspectedNode.id) || [] : []
   const inspectedDirectCallees = inspectedNode ? model.outgoing.get(inspectedNode.id) || [] : []
 
+  const showDiffView = Boolean(
+    neighborhood.center &&
+      (!neighborhood.hasConnections || neighborhood.center.kindLower === 'variable'),
+  )
+
   const measureAndFit = useCallback(() => {
-    if (!neighborhood.hasConnections) return
+    if (showDiffView || !neighborhood.hasConnections) return
     const stageEl = stageRef.current
     const canvasEl = canvasRef.current
     if (!stageEl || !canvasEl) return
@@ -626,31 +808,26 @@ function Commitgraph() {
       const srcRank = neighborhood.rankById?.get(edge.source) ?? 0
       const tgtRank = neighborhood.rankById?.get(edge.target) ?? 0
 
-      let x1
-      let y1
-      let x2
-      let y2
       let d
       if (srcRank < tgtRank) {
-        x1 = (sRect.right - canvasRect.left) / scaleX
-        y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
-        x2 = (tRect.left - canvasRect.left) / scaleX
-        y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
+        const x1 = (sRect.right - canvasRect.left) / scaleX
+        const y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
+        const x2 = (tRect.left - canvasRect.left) / scaleX
+        const y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
         const dx = Math.max(24, (x2 - x1) * 0.5)
         d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
       } else if (srcRank > tgtRank) {
-        // Back-edge (cycle): draw a subtle arc underneath/above toward the left.
-        x1 = (sRect.left - canvasRect.left) / scaleX
-        y1 = (sRect.bottom - canvasRect.top - 10) / scaleY
-        x2 = (tRect.right - canvasRect.left) / scaleX
-        y2 = (tRect.bottom - canvasRect.top - 10) / scaleY
+        const x1 = (sRect.left - canvasRect.left) / scaleX
+        const y1 = (sRect.bottom - canvasRect.top - 10) / scaleY
+        const x2 = (tRect.right - canvasRect.left) / scaleX
+        const y2 = (tRect.bottom - canvasRect.top - 10) / scaleY
         const bend = Math.max(36, Math.abs(x1 - x2) * 0.25)
         d = `M ${x1} ${y1} C ${x1 - bend} ${y1 + bend}, ${x2 + bend} ${y2 + bend}, ${x2} ${y2}`
       } else {
-        x1 = (sRect.right - canvasRect.left) / scaleX
-        y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
-        x2 = (tRect.right - canvasRect.left) / scaleX
-        y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
+        const x1 = (sRect.right - canvasRect.left) / scaleX
+        const y1 = (sRect.top + sRect.height / 2 - canvasRect.top) / scaleY
+        const x2 = (tRect.right - canvasRect.left) / scaleX
+        const y2 = (tRect.top + tRect.height / 2 - canvasRect.top) / scaleY
         d = `M ${x1} ${y1} C ${x1 + 32} ${y1}, ${x2 + 32} ${y2}, ${x2} ${y2}`
       }
 
@@ -665,7 +842,7 @@ function Commitgraph() {
     })
 
     setConnectors({ width: naturalW, height: naturalH, paths })
-  }, [neighborhood, activeInspectedId])
+  }, [neighborhood, activeInspectedId, showDiffView])
 
   useLayoutEffect(() => {
     measureAndFit()
@@ -784,9 +961,10 @@ function Commitgraph() {
   }
 
   const orderedCallerLevels = [...neighborhood.callerLevels].reverse()
-  const showFlow = neighborhood.hasConnections
   const totalCallersShown = neighborhood.callerLevels.reduce((acc, l) => acc + l.ids.length, 0)
   const totalCalleesShown = neighborhood.calleeLevels.reduce((acc, l) => acc + l.ids.length, 0)
+  const formatOptionLabel = (n) =>
+    `[${n.statusLabel}] ${n.displayName}${n.file ? ` — ${n.file}` : ''} (${formatConnectionCount(model.connectionCount(n.id))})`
 
   return (
     <div className="cg-page">
@@ -806,8 +984,7 @@ function Commitgraph() {
                 <optgroup label="Conflicts">
                   {selectorGroups.conflicts.map((n) => (
                     <option key={n.id} value={n.id}>
-                      [{n.statusLabel}] {n.displayName}
-                      {n.file ? ` — ${n.file}` : ''}
+                      {formatOptionLabel(n)}
                     </option>
                   ))}
                 </optgroup>
@@ -816,8 +993,7 @@ function Commitgraph() {
                 <optgroup label="Other symbols">
                   {selectorGroups.others.map((n) => (
                     <option key={n.id} value={n.id}>
-                      [{n.statusLabel}] {n.displayName}
-                      {n.file ? ` — ${n.file}` : ''}
+                      {formatOptionLabel(n)}
                     </option>
                   ))}
                 </optgroup>
@@ -846,6 +1022,7 @@ function Commitgraph() {
             type="button"
             className="cg-btn"
             onClick={measureAndFit}
+            disabled={showDiffView}
             title="Fit graph to screen"
           >
             <Maximize2 size={14} aria-hidden="true" />
@@ -861,137 +1038,168 @@ function Commitgraph() {
           role="region"
           aria-label="Call flow graph"
         >
-          {showFlow ? (
-            <div className="cg-stage-viewport">
-              <div
-                ref={canvasRef}
-                className="cg-canvas"
-                style={{ transform: `scale(${fitScale})` }}
-              >
-                {connectors.paths.length > 0 && (
-                  <svg
-                    className="cg-connectors"
-                    width={connectors.width}
-                    height={connectors.height}
-                    aria-hidden="true"
-                  >
-                    <defs>
-                      <marker
-                        id="cg-arrow"
-                        viewBox="0 0 10 10"
-                        refX="8"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head" />
-                      </marker>
-                      <marker
-                        id="cg-arrow-active"
-                        viewBox="0 0 10 10"
-                        refX="8"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head-active" />
-                      </marker>
-                    </defs>
-                    {connectors.paths.map((path) => (
-                      <path
-                        key={path.id}
-                        d={path.d}
-                        className={`cg-connector-path${path.isCycle ? ' is-cycle' : ''}${path.highlighted ? ' is-highlighted' : ''}`}
-                        markerEnd={path.highlighted ? 'url(#cg-arrow-active)' : 'url(#cg-arrow)'}
-                      />
-                    ))}
-                  </svg>
-                )}
+          {!showDiffView ? (
+            <div className="cg-stage-flow-wrap">
+              <div className="cg-stage-viewport">
+                <div
+                  ref={canvasRef}
+                  className="cg-canvas"
+                  style={{ transform: `scale(${fitScale})` }}
+                >
+                  {connectors.paths.length > 0 && (
+                    <svg
+                      className="cg-connectors"
+                      width={connectors.width}
+                      height={connectors.height}
+                      aria-hidden="true"
+                    >
+                      <defs>
+                        <marker
+                          id="cg-arrow"
+                          viewBox="0 0 10 10"
+                          refX="8"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head" />
+                        </marker>
+                        <marker
+                          id="cg-arrow-active"
+                          viewBox="0 0 10 10"
+                          refX="8"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1 L 8 5 L 0 9 z" className="cg-arrow-head-active" />
+                        </marker>
+                      </defs>
+                      {connectors.paths.map((path) => (
+                        <path
+                          key={path.id}
+                          d={path.d}
+                          className={`cg-connector-path${path.isCycle ? ' is-cycle' : ''}${path.highlighted ? ' is-highlighted' : ''}`}
+                          markerEnd={path.highlighted ? 'url(#cg-arrow-active)' : 'url(#cg-arrow)'}
+                        />
+                      ))}
+                    </svg>
+                  )}
 
-                <div className="cg-flow-grid">
-                  {/* Callers (left) */}
-                  <div className="cg-side-col cg-callers-col" aria-label="Callers">
-                    <div className="cg-col-header">
-                      <ArrowLeft size={13} aria-hidden="true" />
-                      <span>Callers ({totalCallersShown})</span>
-                    </div>
-                    {orderedCallerLevels.length > 0 ? (
-                      <div className="cg-depth-lanes">
-                        {orderedCallerLevels.map((lvl) => (
-                          <div key={`in-${lvl.depth}`} className="cg-lane">
-                            {depth > 1 && (
-                              <div className="cg-lane-label">Depth {lvl.depth}</div>
-                            )}
-                            {lvl.ids.map((id) =>
-                              renderNodeCard(model.nodeById.get(id), 'caller'),
-                            )}
-                          </div>
-                        ))}
+                  <div className="cg-flow-grid">
+                    <div className="cg-side-col cg-callers-col" aria-label="Callers">
+                      <div className="cg-col-header">
+                        <ArrowLeft size={13} aria-hidden="true" />
+                        <span>Callers ({totalCallersShown})</span>
                       </div>
-                    ) : (
-                      <div className="cg-col-empty">No callers</div>
-                    )}
-                  </div>
-
-                  {/* Selected function (middle) */}
-                  <div className="cg-center-col" aria-label="Selected function">
-                    <div className="cg-col-header">
-                      <span>Selected</span>
+                      {orderedCallerLevels.length > 0 ? (
+                        <div className="cg-depth-lanes">
+                          {orderedCallerLevels.map((lvl) => (
+                            <div key={`in-${lvl.depth}`} className="cg-lane">
+                              {depth > 1 && (
+                                <div className="cg-lane-label">Depth {lvl.depth}</div>
+                              )}
+                              {lvl.ids.map((id) =>
+                                renderNodeCard(model.nodeById.get(id), 'caller'),
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="cg-col-empty">No callers</div>
+                      )}
                     </div>
-                    {renderNodeCard(neighborhood.center, 'center')}
-                    {neighborhood.hasSelfLoop && (
-                      <div className="cg-self-loop-pill">Calls itself (recursive)</div>
-                    )}
-                  </div>
 
-                  {/* Callees (right) */}
-                  <div className="cg-side-col cg-callees-col" aria-label="Callees">
-                    <div className="cg-col-header">
-                      <span>Callees ({totalCalleesShown})</span>
-                      <ArrowRight size={13} aria-hidden="true" />
-                    </div>
-                    {neighborhood.calleeLevels.length > 0 ? (
-                      <div className="cg-depth-lanes">
-                        {neighborhood.calleeLevels.map((lvl) => (
-                          <div key={`out-${lvl.depth}`} className="cg-lane">
-                            {depth > 1 && (
-                              <div className="cg-lane-label">Depth {lvl.depth}</div>
-                            )}
-                            {lvl.ids.map((id) =>
-                              renderNodeCard(model.nodeById.get(id), 'callee'),
-                            )}
-                          </div>
-                        ))}
+                    <div className="cg-center-col" aria-label="Selected function">
+                      <div className="cg-col-header">
+                        <span>Selected</span>
                       </div>
-                    ) : (
-                      <div className="cg-col-empty">No callees</div>
-                    )}
+                      {renderNodeCard(neighborhood.center, 'center')}
+                      {neighborhood.hasSelfLoop && (
+                        <div className="cg-self-loop-pill">Calls itself (recursive)</div>
+                      )}
+                    </div>
+
+                    <div className="cg-side-col cg-callees-col" aria-label="Callees">
+                      <div className="cg-col-header">
+                        <span>Callees ({totalCalleesShown})</span>
+                        <ArrowRight size={13} aria-hidden="true" />
+                      </div>
+                      {neighborhood.calleeLevels.length > 0 ? (
+                        <div className="cg-depth-lanes">
+                          {neighborhood.calleeLevels.map((lvl) => (
+                            <div key={`out-${lvl.depth}`} className="cg-lane">
+                              {depth > 1 && (
+                                <div className="cg-lane-label">Depth {lvl.depth}</div>
+                              )}
+                              {lvl.ids.map((id) =>
+                                renderNodeCard(model.nodeById.get(id), 'callee'),
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="cg-col-empty">No callees</div>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
+
+              {neighborhood.center.isClass && (
+                <div className="cg-flow-class-dock">
+                  <ClassMethodsList
+                    classNode={neighborhood.center}
+                    methods={centerClassMethods}
+                    model={model}
+                    onSelectMethod={handleCenterOnNode}
+                  />
+                </div>
+              )}
             </div>
           ) : (
-            <div className="cg-stage-empty">
-              <div ref={canvasRef} className="cg-empty-focus-wrap">
-                {renderNodeCard(neighborhood.center, 'center')}
-                <div className="cg-empty-callout" role="status">
-                  <h2>No callers or callees found</h2>
-                  <p>
-                    <strong>{neighborhood.center.displayName}</strong> has no resolved call
-                    connections in this graph.
-                    {hasAnyConnectedNode
-                      ? ' Choose another conflict from the selector above to inspect its call flow.'
-                      : ''}
-                  </p>
+            <div className="cg-stage-detail">
+              <div className="cg-detail-focus-bar">
+                <div className="cg-detail-focus-title">
+                  <span className="cg-kind-tag">{neighborhood.center.kind}</span>
+                  <StatusBadge
+                    statusKey={neighborhood.center.statusKey}
+                    label={neighborhood.center.statusLabel}
+                    size="md"
+                  />
+                  <h2 className="cg-mono">{neighborhood.center.displayName}</h2>
+                  {neighborhood.center.line > 0 && (
+                    <span className="cg-detail-line cg-mono">L{neighborhood.center.line}</span>
+                  )}
                 </div>
+                <span className="cg-detail-note">
+                  {neighborhood.hasConnections
+                    ? 'Variable diff view'
+                    : 'No callers or callees — showing side-by-side diff'}
+                </span>
               </div>
+
+              {neighborhood.center.isClass && (
+                <ClassMethodsList
+                  classNode={neighborhood.center}
+                  methods={centerClassMethods}
+                  model={model}
+                  onSelectMethod={handleCenterOnNode}
+                />
+              )}
+
+              <SideBySideDiff
+                node={neighborhood.center}
+                fallbackContent={centerEnrichment.astContent}
+              />
             </div>
           )}
 
           <div className="cg-stage-legend" aria-label="Status legend">
             <StatusBadge statusKey="conflict" label="Conflict" />
+            <StatusBadge statusKey="signature_changed" label="Signature changed" />
             <StatusBadge statusKey="added" label="Added" />
             <StatusBadge statusKey="updated" label="Updated" />
             <StatusBadge statusKey="deleted" label="Deleted" />
@@ -1090,6 +1298,16 @@ function Commitgraph() {
               </div>
             )}
           </dl>
+
+          {inspectedNode.isClass && inspectedNode.id !== neighborhood.center.id && (
+            <ClassMethodsList
+              classNode={inspectedNode}
+              methods={inspectedClassMethods}
+              model={model}
+              onSelectMethod={handleCenterOnNode}
+              compact
+            />
+          )}
 
           {codeTabs.length > 0 ? (
             <div className="cg-code-section">

@@ -11,15 +11,19 @@ import (
 // ─── Cytoscape JSON structs (compound nodes) ──────────────────────────────
 
 type CyNodeData struct {
-	ID        string `json:"id"`
-	Label     string `json:"label"`
-	Status    string `json:"status"`
-	Kind      string `json:"kind"`
-	Parent    string `json:"parent,omitempty"`
-	Line      int    `json:"line,omitempty"`
-	BaseCode  string `json:"base_code,omitempty"`
-	OurCode   string `json:"our_code,omitempty"`
-	TheirCode string `json:"their_code,omitempty"`
+	ID               string `json:"id"`
+	Label            string `json:"label"`
+	Status           string `json:"status"`
+	Kind             string `json:"kind"`
+	Parent           string `json:"parent,omitempty"`
+	Line             int    `json:"line,omitempty"`
+	Scope            string `json:"scope,omitempty"`
+	Signature        string `json:"signature,omitempty"`
+	Identity         string `json:"identity,omitempty"`
+	SignatureChanged bool   `json:"signature_changed,omitempty"`
+	BaseCode         string `json:"base_code,omitempty"`
+	OurCode          string `json:"our_code,omitempty"`
+	TheirCode        string `json:"their_code,omitempty"`
 }
 
 type CyNode struct {
@@ -88,37 +92,90 @@ func BuildCyGraph(repoRoot, fileName string, diff semantic.SmartDiffResult, sema
 		Kind:   "file",
 	}})
 
+	// Seed signature-changed pairs into a dedicated graph scope so callers of
+	// 2-way signature-changed methods (with no base) stay connected in the UI
+	// graph without altering the AI prompt's conflictScope.
 	type elemMeta struct {
-		kind      string
-		name      string
-		line      int
-		status    string
-		baseCode  string
-		ourCode   string
-		theirCode string
+		kind             string
+		name             string
+		line             int
+		status           string
+		scope            string
+		signature        string
+		identity         string
+		signatureChanged bool
+		baseCode         string
+		ourCode          string
+		theirCode        string
 	}
 	statusMap := map[string]elemMeta{}
 
 	for _, item := range diff.Collisions {
-		statusMap[diffKey(item)] = elemMeta{
+		k := diffKey(item)
+		_, scope, _, _, sig := parseIdentity(item.Identity)
+		sigChanged := strings.HasPrefix(item.Identity, "decl|")
+		statusMap[k] = elemMeta{
 			kind: item.Kind, name: item.Name, line: item.Line, status: "collision",
+			scope: scope, signature: sig, identity: item.Identity, signatureChanged: sigChanged,
 			baseCode: item.BaseContent, ourCode: item.OurContent, theirCode: item.TheirContent,
 		}
 	}
+
+	// Reuse findSignatureChangedPairs to keep merging logic in one place.
+	sigPairs := findSignatureChangedPairs(diff)
+
+	mergedKeys := make(map[string]struct{})
+	for _, pair := range sigPairs {
+		oItem, tItem := pair.our, pair.their
+		_, oScope, _, _, oSig := parseIdentity(oItem.Identity)
+		_, _, _, _, tSig := parseIdentity(tItem.Identity)
+		mergedID := "decl|" + pair.declKey
+		mergedSig := strings.TrimSpace(oSig + " → " + tSig)
+		baseCode := oItem.BaseContent
+		if baseCode == "" {
+			baseCode = tItem.BaseContent
+		}
+		statusMap[mergedID] = elemMeta{
+			kind:             oItem.Kind,
+			name:             oItem.Name,
+			line:             oItem.Line,
+			status:           "collision",
+			scope:            oScope,
+			signature:        mergedSig,
+			identity:         mergedID,
+			signatureChanged: true,
+			baseCode:         baseCode,
+			ourCode:          oItem.OurContent,
+			theirCode:        tItem.TheirContent,
+		}
+		mergedKeys[diffKey(oItem)] = struct{}{}
+		mergedKeys[diffKey(tItem)] = struct{}{}
+	}
+
 	for _, item := range diff.OurChanges {
 		k := diffKey(item)
+		if _, merged := mergedKeys[k]; merged {
+			continue
+		}
 		if _, exists := statusMap[k]; !exists {
+			_, scope, _, _, sig := parseIdentity(item.Identity)
 			statusMap[k] = elemMeta{
 				kind: item.Kind, name: item.Name, line: item.Line, status: strings.ToLower(item.Type),
+				scope: scope, signature: sig, identity: item.Identity,
 				baseCode: item.BaseContent, ourCode: item.OurContent, theirCode: item.TheirContent,
 			}
 		}
 	}
 	for _, item := range diff.TheirChanges {
 		k := diffKey(item)
+		if _, merged := mergedKeys[k]; merged {
+			continue
+		}
 		if _, exists := statusMap[k]; !exists {
+			_, scope, _, _, sig := parseIdentity(item.Identity)
 			statusMap[k] = elemMeta{
 				kind: item.Kind, name: item.Name, line: item.Line, status: strings.ToLower(item.Type),
+				scope: scope, signature: sig, identity: item.Identity,
 				baseCode: item.BaseContent, ourCode: item.OurContent, theirCode: item.TheirContent,
 			}
 		}
@@ -135,15 +192,19 @@ func BuildCyGraph(repoRoot, fileName string, diff semantic.SmartDiffResult, sema
 		nodeID := sanitizeID(rootID + "__" + key)
 		nodeIDByKey[key] = nodeID
 		appendNode(CyNode{Data: CyNodeData{
-			ID:        nodeID,
-			Parent:    rootID,
-			Label:     fmt.Sprintf("%s: %s (L%d)", meta.kind, meta.name, meta.line),
-			Status:    meta.status,
-			Kind:      meta.kind,
-			Line:      meta.line,
-			BaseCode:  meta.baseCode,
-			OurCode:   meta.ourCode,
-			TheirCode: meta.theirCode,
+			ID:               nodeID,
+			Parent:           rootID,
+			Label:            formatSemanticNodeLabel(meta.kind, meta.name, meta.line),
+			Status:           meta.status,
+			Kind:             meta.kind,
+			Line:             meta.line,
+			Scope:            meta.scope,
+			Signature:        meta.signature,
+			Identity:         meta.identity,
+			SignatureChanged: meta.signatureChanged,
+			BaseCode:         meta.baseCode,
+			OurCode:          meta.ourCode,
+			TheirCode:        meta.theirCode,
 		}})
 	}
 
@@ -227,17 +288,22 @@ func BuildCyGraph(repoRoot, fileName string, diff semantic.SmartDiffResult, sema
 			nodeID := sanitizeID(rootID + "__" + item.key)
 			nodeIDByKey[item.key] = nodeID
 			semanticToCyID[item.node.ID] = nodeID
+			_, scope, _, _, sig := parseIdentity(item.node.Identity)
 			appendNode(CyNode{Data: CyNodeData{
-				ID:     nodeID,
-				Parent: rootID,
-				Label:  formatSemanticNodeLabel(item.node.Kind, item.node.Name, item.node.Line),
-				Status: "unchanged",
-				Kind:   item.node.Kind,
-				Line:   item.node.Line,
+				ID:        nodeID,
+				Parent:    rootID,
+				Label:     formatSemanticNodeLabel(item.node.Kind, item.node.Name, item.node.Line),
+				Status:    "unchanged",
+				Kind:      item.node.Kind,
+				Line:      item.node.Line,
+				Scope:     scope,
+				Signature: sig,
+				Identity:  item.node.Identity,
 			}})
 		}
 
 		seenEdgeIDs := make(map[string]struct{})
+		seenEdgePairs := make(map[string]struct{})
 		for _, edge := range sg.Edges {
 			if edge.Type != "CALLS" {
 				continue
@@ -250,6 +316,11 @@ func BuildCyGraph(repoRoot, fileName string, diff semantic.SmartDiffResult, sema
 			if !ok {
 				continue
 			}
+			pairKey := sourceNodeID + "\x00" + targetNodeID + "\x00" + edge.Type
+			if _, exists := seenEdgePairs[pairKey]; exists {
+				continue
+			}
+			seenEdgePairs[pairKey] = struct{}{}
 			edgeID := sanitizeID(edge.ID)
 			if _, exists := seenEdgeIDs[edgeID]; exists {
 				continue
@@ -339,6 +410,125 @@ func formatSemanticNodeLabel(kind, name string, line int) string {
 		return fmt.Sprintf("%s: %s (L%d)", kind, name, line)
 	}
 	return fmt.Sprintf("%s: %s", kind, name)
+}
+
+func isCallableKind(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "function", "method", "constructor":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseIdentity extracts file, scope, kind, name, and signature from either a
+// standard SymbolIdentity ("file|scope|kind|name|signature") or a reconciled
+// declaration key ("decl|file|scope|kind|name").
+func parseIdentity(identity string) (file, scope, kind, name, signature string) {
+	if identity == "" {
+		return "", "", "", "", ""
+	}
+	if strings.HasPrefix(identity, "decl|") {
+		parts := strings.SplitN(identity, "|", 5)
+		if len(parts) == 5 {
+			return parts[1], parts[2], parts[3], parts[4], ""
+		}
+		return "", "", "", "", ""
+	}
+	parts := strings.SplitN(identity, "|", 5)
+	if len(parts) == 5 {
+		return parts[0], parts[1], parts[2], parts[3], parts[4]
+	}
+	return "", "", "", "", ""
+}
+
+type signatureChangedPair struct {
+	declKey string
+	our     semantic.DiffItem
+	their   semantic.DiffItem
+}
+
+func findSignatureChangedPairs(diff semantic.SmartDiffResult) []signatureChangedPair {
+	oursByDecl := make(map[string][]semantic.DiffItem)
+	theirsByDecl := make(map[string][]semantic.DiffItem)
+	collisionDecls := make(map[string]struct{})
+	for _, item := range diff.Collisions {
+		if dk := itemDeclarationKey(item); dk != "" {
+			collisionDecls[dk] = struct{}{}
+		}
+	}
+	for _, item := range diff.OurChanges {
+		if isCallableKind(item.Kind) && (item.Type == "ADDED" || item.Type == "UPDATED") {
+			if dk := itemDeclarationKey(item); dk != "" {
+				oursByDecl[dk] = append(oursByDecl[dk], item)
+			}
+		}
+	}
+	for _, item := range diff.TheirChanges {
+		if isCallableKind(item.Kind) && (item.Type == "ADDED" || item.Type == "UPDATED") {
+			if dk := itemDeclarationKey(item); dk != "" {
+				theirsByDecl[dk] = append(theirsByDecl[dk], item)
+			}
+		}
+	}
+	declKeys := make([]string, 0, len(oursByDecl))
+	for dk := range oursByDecl {
+		declKeys = append(declKeys, dk)
+	}
+	sort.Strings(declKeys)
+	var pairs []signatureChangedPair
+	for _, dk := range declKeys {
+		if _, hasCol := collisionDecls[dk]; hasCol {
+			continue
+		}
+		oList := oursByDecl[dk]
+		tList := theirsByDecl[dk]
+		if len(oList) != 1 || len(tList) != 1 {
+			continue
+		}
+		_, _, _, _, oSig := parseIdentity(oList[0].Identity)
+		_, _, _, _, tSig := parseIdentity(tList[0].Identity)
+		if oSig == tSig {
+			continue
+		}
+		pairs = append(pairs, signatureChangedPair{declKey: dk, our: oList[0], their: tList[0]})
+	}
+	return pairs
+}
+
+// SignatureChangedSeeds returns synthetic collision items for 2-way
+// signature-changed methods (no base version) so ComputeConflictScope can
+// retain their callers and callees for the UI graph.
+func SignatureChangedSeeds(diff semantic.SmartDiffResult) []semantic.DiffItem {
+	pairs := findSignatureChangedPairs(diff)
+	if len(pairs) == 0 {
+		return nil
+	}
+	seeds := make([]semantic.DiffItem, 0, len(pairs))
+	for _, p := range pairs {
+		seeds = append(seeds, semantic.DiffItem{
+			Type:     "COLLISION",
+			Kind:     p.our.Kind,
+			Name:     p.our.Name,
+			Line:     p.our.Line,
+			File:     p.our.File,
+			Identity: "decl|" + p.declKey,
+		})
+	}
+	return seeds
+}
+
+func itemDeclarationKey(item semantic.DiffItem) string {
+	if item.Identity != "" {
+		file, scope, kind, name, _ := parseIdentity(item.Identity)
+		if kind != "" || name != "" {
+			return strings.Join([]string{file, scope, kind, name}, "|")
+		}
+	}
+	if item.Kind == "" && item.Name == "" {
+		return ""
+	}
+	return strings.Join([]string{item.File, "", item.Kind, item.Name}, "|")
 }
 
 func sanitizeID(s string) string {
