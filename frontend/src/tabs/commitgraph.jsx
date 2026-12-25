@@ -568,9 +568,7 @@ function ClassMethodsList({ classNode, methods, model, onSelectMethod, compact =
                     )}
                   </span>
                   <span className="cg-method-meta">
-                    {!compact && (
-                      <span className="cg-method-count">{formatConnectionCount(count)}</span>
-                    )}
+                    <span className="cg-method-count">{formatConnectionCount(count)}</span>
                     <StatusBadge statusKey={method.statusKey} label={method.statusLabel} />
                   </span>
                 </button>

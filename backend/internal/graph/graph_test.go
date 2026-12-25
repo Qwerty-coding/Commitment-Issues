@@ -286,3 +286,76 @@ func TestBuildCyGraph_MergesTwoWaySignatureChangedMethodAndPopulatesScope(t *tes
 		t.Errorf("expected both OurCode and TheirCode preserved on merged node: %+v", merged)
 	}
 }
+
+func TestIncludeClassMembers_IncludesUnchangedAndUnconnectedMethods(t *testing.T) {
+	diff := semantic.SmartDiffResult{
+		Collisions: []semantic.DiffItem{
+			{
+				Type:     "COLLISION",
+				Kind:     "Class",
+				Name:     "OrderEngine",
+				Line:     1,
+				File:     "orders.py",
+				Identity: "orders.py||Class|OrderEngine|",
+			},
+			{
+				Type:     "COLLISION",
+				Kind:     "Method",
+				Name:     "process",
+				Line:     10,
+				File:     "orders.py",
+				Identity: "orders.py|OrderEngine|Method|process|(self)",
+			},
+		},
+	}
+	fullGraph := semantic.SemanticGraph{
+		Nodes: []semantic.SemanticNode{
+			{ID: "cls", Kind: "Class", Name: "OrderEngine", Line: 1, Identity: "orders.py||Class|OrderEngine|"},
+			{ID: "m_init", Kind: "Method", Name: "__init__", Line: 2, Identity: "orders.py|OrderEngine|Method|__init__|(self)"},
+			{ID: "m_load", Kind: "Method", Name: "_load", Line: 5, Identity: "orders.py|OrderEngine|Method|_load|(self)"},
+			{ID: "m_proc", Kind: "Method", Name: "process", Line: 10, Identity: "orders.py|OrderEngine|Method|process|(self)"},
+			{ID: "m_audit", Kind: "Method", Name: "audit", Line: 20, Identity: "orders.py|OrderEngine|Method|audit|(self)"},
+			{ID: "m_other", Kind: "Method", Name: "other_fn", Line: 30, Identity: "orders.py|OtherClass|Method|other_fn|(self)"},
+		},
+		Edges: []semantic.SemanticEdge{
+			{ID: "e_init_load", Source: "m_init", Target: "m_load", Type: "CALLS"},
+		},
+	}
+
+	base := BuildCyGraph("", "orders.py", diff, semantic.SemanticGraph{
+		Nodes: []semantic.SemanticNode{fullGraph.Nodes[0], fullGraph.Nodes[3]},
+	})
+	withMembers := IncludeClassMembers(base, "", "orders.py", fullGraph)
+
+	got := map[string]CyNodeData{}
+	for _, n := range withMembers.Elements.Nodes {
+		if n.Data.Kind == "Method" {
+			got[n.Data.Identity] = n.Data
+		}
+	}
+
+	for _, want := range []string{
+		"orders.py|OrderEngine|Method|__init__|(self)",
+		"orders.py|OrderEngine|Method|_load|(self)",
+		"orders.py|OrderEngine|Method|process|(self)",
+		"orders.py|OrderEngine|Method|audit|(self)",
+	} {
+		node, ok := got[want]
+		if !ok {
+			t.Errorf("missing class method %q; got %+v", want, got)
+			continue
+		}
+		if node.Scope != "OrderEngine" {
+			t.Errorf("method %q scope = %q, want OrderEngine", want, node.Scope)
+		}
+	}
+	if got["orders.py|OrderEngine|Method|audit|(self)"].Status != "unchanged" {
+		t.Errorf("expected unconnected audit method status unchanged")
+	}
+	if _, leaked := got["orders.py|OtherClass|Method|other_fn|(self)"]; leaked {
+		t.Errorf("must not include method from OtherClass")
+	}
+	if len(withMembers.Elements.Edges) != 1 {
+		t.Errorf("expected internal __init__ -> _load edge preserved, got %d: %+v", len(withMembers.Elements.Edges), withMembers.Elements.Edges)
+	}
+}

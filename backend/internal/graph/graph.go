@@ -412,6 +412,179 @@ func formatSemanticNodeLabel(kind, name string, line int) string {
 	return fmt.Sprintf("%s: %s", kind, name)
 }
 
+// IncludeClassMembers ensures every callable member declared inside any class
+// node in g (matched strictly by exact enclosing Scope, never line ranges) is
+// present in g — including unchanged, unconnected, and conflict-free methods.
+// Any CALLS edges between symbols present in the resulting graph are also kept.
+func IncludeClassMembers(g CyGraph, repoRoot, fileName string, fullGraph semantic.SemanticGraph) CyGraph {
+	if len(g.Elements.Nodes) == 0 || len(fullGraph.Nodes) == 0 {
+		return g
+	}
+
+	rootID := "file__" + sanitizeID(graphFileKey(repoRoot, fileName))
+	classScopes := make(map[string]struct{})
+	seenNodeIDs := make(map[string]struct{}, len(g.Elements.Nodes))
+	existingKeys := make(map[string]string, len(g.Elements.Nodes))
+
+	for _, n := range g.Elements.Nodes {
+		seenNodeIDs[n.Data.ID] = struct{}{}
+		if n.Data.Identity != "" {
+			existingKeys[n.Data.Identity] = n.Data.ID
+			if strings.HasPrefix(n.Data.Identity, "decl|") {
+				existingKeys[n.Data.Identity] = n.Data.ID
+			}
+		} else {
+			existingKeys[strings.ToLower(n.Data.Kind)+":"+labelDisplayName(n.Data.Label)] = n.Data.ID
+		}
+		if isClassScopeKind(n.Data.Kind) {
+			name := ""
+			if n.Data.Identity != "" {
+				_, _, _, name, _ = parseIdentity(n.Data.Identity)
+			}
+			if name == "" {
+				name = labelDisplayName(n.Data.Label)
+			}
+			if name != "" {
+				classScopes[joinScope(n.Data.Scope, name)] = struct{}{}
+			}
+		}
+	}
+
+	if len(classScopes) == 0 {
+		return g
+	}
+
+	semToCyID := make(map[string]string, len(fullGraph.Nodes))
+	for _, sn := range fullGraph.Nodes {
+		if id, ok := matchExistingNodeID(sn, existingKeys); ok {
+			semToCyID[sn.ID] = id
+		}
+	}
+
+	type pendingMember struct {
+		key   string
+		scope string
+		sig   string
+		node  semantic.SemanticNode
+	}
+	var toAdd []pendingMember
+	for _, sn := range fullGraph.Nodes {
+		if _, mapped := semToCyID[sn.ID]; mapped {
+			continue
+		}
+		if !isCallableKind(sn.Kind) {
+			continue
+		}
+		_, scope, _, _, sig := parseIdentity(sn.Identity)
+		if _, inClass := classScopes[scope]; !inClass {
+			continue
+		}
+		toAdd = append(toAdd, pendingMember{
+			key:   semanticNodeKey(sn),
+			scope: scope,
+			sig:   sig,
+			node:  sn,
+		})
+	}
+
+	sort.SliceStable(toAdd, func(i, j int) bool {
+		if toAdd[i].key != toAdd[j].key {
+			return toAdd[i].key < toAdd[j].key
+		}
+		return toAdd[i].node.ID < toAdd[j].node.ID
+	})
+
+	nodes := append([]CyNode(nil), g.Elements.Nodes...)
+	for _, m := range toAdd {
+		nodeID := sanitizeID(rootID + "__" + m.key)
+		semToCyID[m.node.ID] = nodeID
+		if _, exists := seenNodeIDs[nodeID]; exists {
+			continue
+		}
+		seenNodeIDs[nodeID] = struct{}{}
+		existingKeys[m.key] = nodeID
+		nodes = append(nodes, CyNode{Data: CyNodeData{
+			ID:        nodeID,
+			Parent:    rootID,
+			Label:     formatSemanticNodeLabel(m.node.Kind, m.node.Name, m.node.Line),
+			Status:    "unchanged",
+			Kind:      m.node.Kind,
+			Line:      m.node.Line,
+			Scope:     m.scope,
+			Signature: m.sig,
+			Identity:  m.node.Identity,
+		}})
+	}
+
+	edges := append([]CyEdge(nil), g.Elements.Edges...)
+	seenEdgeIDs := make(map[string]struct{}, len(edges))
+	seenEdgePairs := make(map[string]struct{}, len(edges))
+	for _, e := range edges {
+		seenEdgeIDs[e.Data.ID] = struct{}{}
+		seenEdgePairs[e.Data.Source+"\x00"+e.Data.Target+"\x00"+e.Data.Type] = struct{}{}
+	}
+	for _, se := range fullGraph.Edges {
+		if se.Type != "CALLS" {
+			continue
+		}
+		srcID, okS := semToCyID[se.Source]
+		tgtID, okT := semToCyID[se.Target]
+		if !okS || !okT {
+			continue
+		}
+		pairKey := srcID + "\x00" + tgtID + "\x00" + se.Type
+		if _, exists := seenEdgePairs[pairKey]; exists {
+			continue
+		}
+		edgeID := sanitizeID(se.ID)
+		if _, exists := seenEdgeIDs[edgeID]; exists {
+			continue
+		}
+		seenEdgePairs[pairKey] = struct{}{}
+		seenEdgeIDs[edgeID] = struct{}{}
+		edges = append(edges, CyEdge{Data: CyEdgeData{
+			ID:     edgeID,
+			Source: srcID,
+			Target: tgtID,
+			Type:   se.Type,
+		}})
+	}
+
+	sort.Slice(edges, func(i, j int) bool { return edges[i].Data.ID < edges[j].Data.ID })
+	return CyGraph{Elements: CyElements{Nodes: nodes, Edges: edges}}
+}
+
+func isClassScopeKind(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "class", "struct", "interface", "enum", "trait", "module":
+		return true
+	default:
+		return false
+	}
+}
+
+func joinScope(parent, name string) string {
+	switch {
+	case parent == "":
+		return name
+	case name == "":
+		return parent
+	default:
+		return parent + "." + name
+	}
+}
+
+func labelDisplayName(label string) string {
+	s := strings.TrimSpace(label)
+	if idx := strings.Index(s, ":"); idx >= 0 {
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if idx := strings.LastIndex(s, " (L"); idx >= 0 && strings.HasSuffix(s, ")") {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
 func isCallableKind(kind string) bool {
 	switch strings.ToLower(kind) {
 	case "function", "method", "constructor":

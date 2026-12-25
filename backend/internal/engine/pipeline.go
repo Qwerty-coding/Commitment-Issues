@@ -432,6 +432,7 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 		run.RegisterPromptContext(repoRoot, conflictData.FileName, promptCtx)
 		graphDiff := smartDiff
 		graphScope := conflictScope
+		fullGraphForUI := mergedSemanticGraph
 		if sigSeeds := graph.SignatureChangedSeeds(smartDiff); len(sigSeeds) > 0 {
 			combined := make([]semantic.DiffItem, 0, len(smartDiff.Collisions)+len(sigSeeds))
 			combined = append(combined, smartDiff.Collisions...)
@@ -440,8 +441,11 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 		}
 		if hasWTMaps {
 			graphDiff, graphScope = remapGraphLines(graphDiff, graphScope, lineMaps)
+			_, fullGraphForUI = remapGraphLines(semantic.SmartDiffResult{}, fullGraphForUI, lineMaps)
 		}
-		run.RegisterGraph(repoRoot, conflictData.FileName, graph.BuildCyGraph(repoRoot, conflictData.FileName, graphDiff, graphScope))
+		cyGraph := graph.BuildCyGraph(repoRoot, conflictData.FileName, graphDiff, graphScope)
+		cyGraph = graph.IncludeClassMembers(cyGraph, repoRoot, conflictData.FileName, fullGraphForUI)
+		run.RegisterGraph(repoRoot, conflictData.FileName, cyGraph)
 
 		// ── Phase 2: compute working-tree hashes and capture conflict regions ──
 		var (
