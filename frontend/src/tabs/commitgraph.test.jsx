@@ -426,11 +426,13 @@ describe('Commitgraph Tab', () => {
     renderGraph()
     await waitFor(() => expect(screen.getByLabelText('Selected conflict')).toBeInTheDocument())
 
-    // Dropdown lists connected conflicts first with connection counts.
+    // Dropdown lists connected conflicts first with connection counts and full hover title.
     const selector = screen.getByLabelText('Selected conflict')
+    expect(selector).toHaveAttribute('title', expect.stringContaining('(2 connections)'))
     const conflictOptions = Array.from(selector.querySelectorAll('optgroup[label="Conflicts"] option'))
     expect(conflictOptions[0].textContent).toContain('process_order')
     expect(conflictOptions[0].textContent).toContain('(2 connections)')
+    expect(conflictOptions[0]).toHaveAttribute('title', conflictOptions[0].textContent)
     expect(conflictOptions[1].textContent).toContain('apply_discount')
     expect(conflictOptions[1].textContent).toContain('Signature changed')
     expect(conflictOptions[1].textContent).toContain('(1 connection)')

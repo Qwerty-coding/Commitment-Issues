@@ -669,10 +669,11 @@ function Commitgraph() {
       const bConnected = bCount > 0 ? 1 : 0
       if (aConnected !== bConnected) return bConnected - aConnected
       if (aCount !== bCount) return bCount - aCount
-      if (a.isCallable !== b.isCallable) return a.isCallable ? -1 : 1
+      const nameCmp = a.displayName.localeCompare(b.displayName)
+      if (nameCmp !== 0) return nameCmp
       const fileCmp = a.file.localeCompare(b.file)
       if (fileCmp !== 0) return fileCmp
-      return a.displayName.localeCompare(b.displayName)
+      return a.id.localeCompare(b.id)
     }
     const conflicts = model.nodes.filter((n) => n.isConflict).sort(sortNodes)
     const others = model.nodes.filter((n) => !n.isConflict).sort(sortNodes)
@@ -1007,25 +1008,32 @@ function Commitgraph() {
             <select
               className="cg-selector"
               aria-label="Selected conflict"
+              title={formatOptionLabel(neighborhood.center)}
               value={activeRootId}
               onChange={(e) => handleSelectConflict(e.target.value)}
             >
               {selectorGroups.conflicts.length > 0 && (
                 <optgroup label="Conflicts">
-                  {selectorGroups.conflicts.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {formatOptionLabel(n)}
-                    </option>
-                  ))}
+                  {selectorGroups.conflicts.map((n) => {
+                    const label = formatOptionLabel(n)
+                    return (
+                      <option key={n.id} value={n.id} title={label}>
+                        {label}
+                      </option>
+                    )
+                  })}
                 </optgroup>
               )}
               {selectorGroups.others.length > 0 && (
                 <optgroup label="Other symbols">
-                  {selectorGroups.others.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {formatOptionLabel(n)}
-                    </option>
-                  ))}
+                  {selectorGroups.others.map((n) => {
+                    const label = formatOptionLabel(n)
+                    return (
+                      <option key={n.id} value={n.id} title={label}>
+                        {label}
+                      </option>
+                    )
+                  })}
                 </optgroup>
               )}
             </select>
