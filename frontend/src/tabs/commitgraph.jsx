@@ -599,6 +599,7 @@ function Commitgraph() {
 
   const stageRef = useRef(null)
   const canvasRef = useRef(null)
+  const flowGridRef = useRef(null)
   const nodeRefs = useRef(new Map())
 
   // Lock page scrolling while Graph is active so everything fits in the viewport.
@@ -773,15 +774,21 @@ function Commitgraph() {
   )
 
   const measureAndFit = useCallback(() => {
-    if (showDiffView || !neighborhood.hasConnections) return
+    if (showDiffView || !neighborhood.hasConnections) {
+      setConnectors((prev) => (prev.paths.length === 0 ? prev : { width: 0, height: 0, paths: [] }))
+      return
+    }
     const stageEl = stageRef.current
     const canvasEl = canvasRef.current
-    if (!stageEl || !canvasEl) return
+    const flowGridEl = flowGridRef.current
+    if (!stageEl || !canvasEl || !flowGridEl) return
 
+    // Measure unscaled layout size from the in-flow grid element so the
+    // absolute SVG overlay can never inflate scrollWidth/scrollHeight.
     const stageW = stageEl.clientWidth
     const stageH = stageEl.clientHeight
-    const naturalW = canvasEl.scrollWidth
-    const naturalH = canvasEl.scrollHeight
+    const naturalW = flowGridEl.offsetWidth
+    const naturalH = flowGridEl.offsetHeight
 
     if (stageW > 0 && stageH > 0 && naturalW > 0 && naturalH > 0) {
       const pad = 32
@@ -791,12 +798,12 @@ function Commitgraph() {
     }
 
     const canvasRect = canvasEl.getBoundingClientRect()
-    if (canvasRect.width <= 0 || canvasRect.height <= 0) {
+    if (canvasRect.width <= 0 || canvasRect.height <= 0 || naturalW <= 0 || naturalH <= 0) {
       setConnectors({ width: 0, height: 0, paths: [] })
       return
     }
-    const scaleX = naturalW > 0 ? canvasRect.width / naturalW : 1
-    const scaleY = naturalH > 0 ? canvasRect.height / naturalH : 1
+    const scaleX = canvasRect.width / naturalW
+    const scaleY = canvasRect.height / naturalH
 
     const paths = []
     neighborhood.visibleEdges.forEach((edge) => {
@@ -841,20 +848,43 @@ function Commitgraph() {
       })
     })
 
-    setConnectors({ width: naturalW, height: naturalH, paths })
+    setConnectors((prev) => {
+      if (
+        prev.width === naturalW &&
+        prev.height === naturalH &&
+        prev.paths.length === paths.length &&
+        prev.paths.every(
+          (p, i) =>
+            p.id === paths[i].id &&
+            p.d === paths[i].d &&
+            p.isCycle === paths[i].isCycle &&
+            p.highlighted === paths[i].highlighted,
+        )
+      ) {
+        return prev
+      }
+      return { width: naturalW, height: naturalH, paths }
+    })
   }, [neighborhood, activeInspectedId, showDiffView])
 
   useLayoutEffect(() => {
     measureAndFit()
-  }, [measureAndFit, fitScale])
+  }, [measureAndFit, fitScale, activeRootId, depth, neighborhood.visibleIds, model])
 
   useEffect(() => {
-    const stageEl = stageRef.current
-    if (!stageEl || typeof ResizeObserver === 'undefined') return
+    if (showDiffView || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => measureAndFit())
-    observer.observe(stageEl)
+    const stageEl = stageRef.current
+    const canvasEl = canvasRef.current
+    const flowGridEl = flowGridRef.current
+    if (stageEl) observer.observe(stageEl)
+    if (canvasEl) observer.observe(canvasEl)
+    if (flowGridEl) observer.observe(flowGridEl)
+    nodeRefs.current.forEach((el) => {
+      if (el) observer.observe(el)
+    })
     return () => observer.disconnect()
-  }, [measureAndFit])
+  }, [measureAndFit, showDiffView, neighborhood.visibleIds])
 
   const handleSelectConflict = (nodeId) => {
     setSelectedRootId(nodeId)
@@ -1046,11 +1076,11 @@ function Commitgraph() {
                   className="cg-canvas"
                   style={{ transform: `scale(${fitScale})` }}
                 >
-                  {connectors.paths.length > 0 && (
+                  {connectors.paths.length > 0 && connectors.width > 0 && connectors.height > 0 && (
                     <svg
                       className="cg-connectors"
-                      width={connectors.width}
-                      height={connectors.height}
+                      viewBox={`0 0 ${connectors.width} ${connectors.height}`}
+                      preserveAspectRatio="none"
                       aria-hidden="true"
                     >
                       <defs>
@@ -1088,7 +1118,7 @@ function Commitgraph() {
                     </svg>
                   )}
 
-                  <div className="cg-flow-grid">
+                  <div ref={flowGridRef} className="cg-flow-grid">
                     <div className="cg-side-col cg-callers-col" aria-label="Callers">
                       <div className="cg-col-header">
                         <ArrowLeft size={13} aria-hidden="true" />
