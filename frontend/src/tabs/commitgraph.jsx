@@ -111,6 +111,7 @@ function buildGraphModel(rawGraph) {
       kind,
       kindLower,
       line,
+      endLine: n.data.end_line || 0,
       scope: n.data.scope || '',
       signature: n.data.signature || '',
       identity: n.data.identity || '',
@@ -297,8 +298,8 @@ function enrichNodeFromAnalysis(node, analysisList) {
 
   const regions = Array.isArray(analysis?.conflictRegions) ? analysis.conflictRegions : []
   const nodeStart = node.line || astMatch?.line || 0
-  let nodeEnd = nodeStart
-  if (astMatch?.endLine && astMatch.line && astMatch.endLine >= astMatch.line) {
+  let nodeEnd = node.endLine || nodeStart
+  if (!node.endLine && astMatch?.endLine && astMatch.line && astMatch.endLine >= astMatch.line) {
     const span = astMatch.endLine - astMatch.line
     nodeEnd = nodeStart + span
   }
@@ -1207,7 +1208,11 @@ function Commitgraph() {
                   />
                   <h2 className="cg-mono">{neighborhood.center.displayName}</h2>
                   {neighborhood.center.line > 0 && (
-                    <span className="cg-detail-line cg-mono">L{neighborhood.center.line}</span>
+                    <span className="cg-detail-line cg-mono">
+                      L{centerEnrichment.endLine > neighborhood.center.line
+                        ? `${neighborhood.center.line}–${centerEnrichment.endLine}`
+                        : neighborhood.center.line}
+                    </span>
                   )}
                 </div>
                 <span className="cg-detail-note">

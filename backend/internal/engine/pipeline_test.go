@@ -390,3 +390,43 @@ func TestProcessConflictFile_GraphUsesRealWorkingTreeLineNumbers(t *testing.T) {
 		t.Errorf("expected merged SignatureChanged node for apply: %+v", merged.Elements.Nodes)
 	}
 }
+
+func TestProcessConflictFile_ClassEndLineAfterConflictRegion(t *testing.T) {
+	dir := t.TempDir()
+	content := "" +
+		"class OrderEngine:\n" + // 1
+		"<<<<<<< HEAD\n" + // 2
+		"    def discount(self, x):\n" + // 3
+		"        return x\n" + // 4
+		"=======\n" + // 5
+		"    def discount(self, x, y):\n" + // 6
+		"        line_a = x\n" + // 7
+		"        line_b = y\n" + // 8
+		"        return line_a + line_b\n" + // 9
+		">>>>>>> feature\n" + // 10
+		"\n" + // 11
+		"    def audit(self):\n" + // 12
+		"        ok = True\n" + // 13
+		"        return ok\n" // 14
+
+	if err := os.WriteFile(filepath.Join(dir, "orders.py"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := runstate.NewRun()
+	outcome := ProcessConflictFile(context.Background(), run, dir, "orders.py", validConfig(), false)
+	if outcome.Err != nil {
+		t.Fatalf("unexpected error: %v", outcome.Err)
+	}
+
+	var clsLine, clsEnd int
+	for _, n := range run.MergedGraph().Elements.Nodes {
+		if n.Data.Kind == "Class" && n.Data.Label == "Class: OrderEngine (L1)" {
+			clsLine = n.Data.Line
+			clsEnd = n.Data.EndLine
+		}
+	}
+	if clsLine != 1 || clsEnd != 14 {
+		t.Errorf("OrderEngine range = %d–%d, want 1–14 (real on-disk end line after conflict region)", clsLine, clsEnd)
+	}
+}

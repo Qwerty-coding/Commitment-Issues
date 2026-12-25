@@ -445,6 +445,8 @@ func ProcessConflictFile(ctx context.Context, run *runstate.Run, repoRoot, targe
 		}
 		cyGraph := graph.BuildCyGraph(repoRoot, conflictData.FileName, graphDiff, graphScope)
 		cyGraph = graph.IncludeClassMembers(cyGraph, repoRoot, conflictData.FileName, fullGraphForUI)
+		endByID, endByDecl, maxByClass := collectRealEndLines(baseASTData, ourASTData, theirASTData, lineMaps, hasWTMaps)
+		cyGraph = graph.ApplyRealEndLines(cyGraph, endByID, endByDecl, maxByClass)
 		run.RegisterGraph(repoRoot, conflictData.FileName, cyGraph)
 
 		// ── Phase 2: compute working-tree hashes and capture conflict regions ──
@@ -782,5 +784,57 @@ func remapGraphLines(diff semantic.SmartDiffResult, scope semantic.SemanticGraph
 	}
 
 	return mappedDiff, mappedScope
+}
+
+// collectRealEndLines records real working-tree EndLine values across base,
+// ours, and theirs ASTs so /api/graph nodes (especially classes whose methods
+// span conflict regions) carry accurate on-disk line ranges.
+func collectRealEndLines(
+	baseAST, ourAST, theirAST parser.ASTContext,
+	maps git.SideLineMaps,
+	hasWTMaps bool,
+) (endByID map[string]int, endByDecl map[string]int, maxByClass map[string]int) {
+	endByID = make(map[string]int)
+	endByDecl = make(map[string]int)
+	maxByClass = make(map[string]int)
+
+	record := func(ast parser.ASTContext, sideMap []int) {
+		process := func(el parser.CodeElement, isCallableOrDecl bool) {
+			if el.EndLine <= 0 {
+				return
+			}
+			end := el.EndLine
+			if hasWTMaps {
+				end = git.MapLine(sideMap, end)
+			}
+			id := semantic.SymbolIdentity(el)
+			if end > endByID[id] {
+				endByID[id] = end
+			}
+			declKey := "decl|" + semantic.DeclarationKey(el)
+			if end > endByDecl[declKey] {
+				endByDecl[declKey] = end
+			}
+			if isCallableOrDecl && el.Scope != "" {
+				switch strings.ToLower(el.Kind) {
+				case "function", "method", "constructor":
+					if end > maxByClass[el.Scope] {
+						maxByClass[el.Scope] = end
+					}
+				}
+			}
+		}
+		for _, fn := range ast.Functions {
+			process(fn, true)
+		}
+		for _, v := range ast.Variables {
+			process(v, false)
+		}
+	}
+
+	record(baseAST, maps.Base)
+	record(ourAST, maps.Ours)
+	record(theirAST, maps.Theirs)
+	return endByID, endByDecl, maxByClass
 }
 

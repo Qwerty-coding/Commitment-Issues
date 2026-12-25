@@ -17,6 +17,7 @@ type CyNodeData struct {
 	Kind             string `json:"kind"`
 	Parent           string `json:"parent,omitempty"`
 	Line             int    `json:"line,omitempty"`
+	EndLine          int    `json:"end_line,omitempty"`
 	Scope            string `json:"scope,omitempty"`
 	Signature        string `json:"signature,omitempty"`
 	Identity         string `json:"identity,omitempty"`
@@ -552,6 +553,58 @@ func IncludeClassMembers(g CyGraph, repoRoot, fileName string, fullGraph semanti
 
 	sort.Slice(edges, func(i, j int) bool { return edges[i].Data.ID < edges[j].Data.ID })
 	return CyGraph{Elements: CyElements{Nodes: nodes, Edges: edges}}
+}
+
+// ApplyRealEndLines populates EndLine on each non-file node using real
+// working-tree line numbers. For class-like nodes, EndLine is the maximum of
+// the parser's mapped end line and the end line of its last method in scope.
+func ApplyRealEndLines(
+	g CyGraph,
+	endLineByIdentity map[string]int,
+	endLineByDecl map[string]int,
+	maxMethodEndByClass map[string]int,
+) CyGraph {
+	if len(g.Elements.Nodes) == 0 {
+		return g
+	}
+	nodes := make([]CyNode, len(g.Elements.Nodes))
+	copy(nodes, g.Elements.Nodes)
+	for i := range nodes {
+		d := &nodes[i].Data
+		if d.Kind == "file" || d.Status == "file" {
+			continue
+		}
+		endLine := 0
+		if d.Identity != "" {
+			if v := endLineByIdentity[d.Identity]; v > endLine {
+				endLine = v
+			}
+			if strings.HasPrefix(d.Identity, "decl|") {
+				if v := endLineByDecl[d.Identity]; v > endLine {
+					endLine = v
+				}
+			}
+		}
+		if isClassScopeKind(d.Kind) {
+			name := ""
+			if d.Identity != "" {
+				_, _, _, name, _ = parseIdentity(d.Identity)
+			}
+			if name == "" {
+				name = labelDisplayName(d.Label)
+			}
+			if name != "" {
+				fullScope := joinScope(d.Scope, name)
+				if v := maxMethodEndByClass[fullScope]; v > endLine {
+					endLine = v
+				}
+			}
+		}
+		if endLine > 0 && endLine >= d.Line {
+			d.EndLine = endLine
+		}
+	}
+	return CyGraph{Elements: CyElements{Nodes: nodes, Edges: g.Elements.Edges}}
 }
 
 func isClassScopeKind(kind string) bool {
